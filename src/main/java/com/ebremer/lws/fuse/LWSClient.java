@@ -38,6 +38,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Optional;
 import java.util.OptionalLong;
 import java.util.Set;
@@ -70,13 +71,18 @@ import org.slf4j.LoggerFactory;
  *       that;</li>
  *   <li>update — {@code PUT} to the resource, conditionally with {@code If-Match} on a strong
  *       {@code ETag} (taken from a {@code HEAD} when a write response carries none);</li>
- *   <li>delete — {@code DELETE}, optionally recursive with {@code Depth: infinity}.</li>
+ *   <li>delete — {@code DELETE}, optionally recursive with {@code Depth: infinity};</li>
+ *   <li>move — {@code PATCH} the resource's linkset ({@code application/json-patch+json}) to
+ *       change its {@code up} link, where the storage describes a {@code MoveResource}
+ *       capability.</li>
  * </ul>
  * Directory vs. file comes from the listing's {@code type} or a {@code Link: rel="type"} header;
  * the trailing-slash convention is only a fallback.
  *
  * <p><b>Discovery.</b> {@link #storageRoot} follows a storage description
- * ({@code application/lws+cid}) to its {@code StorageRoot} service.
+ * ({@code application/lws+cid}) to its {@code StorageRoot} service. The mounted storage's own
+ * description, found through {@code Link: rel="https://www.w3.org/ns/lws#storage"}, is read
+ * when its capabilities are first needed.
  *
  * <p><b>Credentials</b> come from an {@link AuthProvider}, which sees every request and response
  * and gets one chance to obtain a credential on a {@code 401} (for LWS, by token exchange at the
@@ -95,10 +101,15 @@ public final class LWSClient {
 
     private static final String LINK_CONTAINER_TYPE = "<" + ContainerListing.CONTAINER_IRI + ">; rel=\"type\"";
     private static final String LINK_DATA_RESOURCE_TYPE = "<" + ContainerListing.DATA_RESOURCE_IRI + ">; rel=\"type\"";
+    /**
+     * Only {@code application/lws+json} is sure to have the LWS container shape, and servers must
+     * honor it. The rest serve earlier-draft servers, for which {@code application/ld+json} and
+     * {@code application/json} were the same document, and Turtle came before that.
+     */
     private static final String LISTING_ACCEPT =
             "application/lws+json, application/ld+json;q=0.9, application/json;q=0.8, text/turtle;q=0.5";
-    private static final String DESCRIPTION_ACCEPT =
-            "application/lws+cid, application/lws+json;q=0.9, application/ld+json;q=0.8, application/json;q=0.7";
+    private static final String LINKSET_ACCEPT = "application/linkset+json";
+    private static final String JSON_PATCH = "application/json-patch+json";
     private static final int MAX_CONTAINER_PAGES = 10_000;
     private static final long LISTING_TTL_MS = 2000L;
     private static final int MAX_RESOLVED_PATHS = 100_000;
@@ -183,6 +194,9 @@ public final class LWSClient {
     private final Map<String, Object> listingLocks = new ConcurrentHashMap<>();
     private volatile boolean postCreateUnsupported;   // an earlier-draft server: create with PUT
     private volatile boolean postCreateWorked;        // a POST has created something: never switch to PUT
+    private final Object moveCapabilityLock = new Object();
+    private volatile boolean moveCapabilityKnown;
+    private volatile StorageDescription.MoveCapability moveCapability;
     private volatile int maxAttempts = 3;
     private volatile Duration initialBackoff = Duration.ofMillis(500);
     private volatile Duration maxRetryWait = Duration.ofSeconds(10);
@@ -268,61 +282,83 @@ public final class LWSClient {
                 || !(description || ContainerListing.isJson(ct))) {
             return here;
         }
-        JsonObject doc;
-        try (JsonReader reader = Json.createReader(new ByteArrayInputStream(r.body()))) {
-            JsonValue v = reader.readValue();
-            if (v.getValueType() != JsonValue.ValueType.OBJECT) {
-                return here;
-            }
-            doc = v.asJsonObject();
-        } catch (RuntimeException notJson) {
+        StorageDescription sd = StorageDescription.parse(r.body(), here);
+        if (sd == null) {
             return here;
         }
-        if (!hasType(doc.get("type"), "Storage")) {
-            return here;
-        }
-        JsonValue services = doc.get("service");
-        List<JsonValue> serviceList = services instanceof JsonArray arr ? arr
-                : services instanceof JsonObject one ? List.of(one) : List.of();
-        for (JsonValue s : serviceList) {
-            if (s instanceof JsonObject svc && hasType(svc.get("type"), "StorageRoot")
-                    && svc.get("serviceEndpoint") instanceof JsonString ep) {
-                URI root;
-                try {
-                    root = here.resolve(ep.getString());
-                } catch (IllegalArgumentException e) {
-                    throw new LWSException(LWSException.Kind.INVALID, "Storage description " + url
-                            + " names an invalid storage root: " + ep.getString(), e);
-                }
-                log.info("{} is a storage description; mounting its storage root {}", url, root);
-                return root;
-            }
-        }
-        throw new LWSException(LWSException.Kind.INVALID, "Storage description " + url + " has no StorageRoot service");
+        log.info("{} is a storage description; mounting its storage root {}", url, sd.storageRoot());
+        return sd.storageRoot();
     }
 
     private HttpResponse<byte[]> getDescription(URI url) {
         return send("GET", url,
-                HttpRequest.newBuilder(url).timeout(requestTimeout).header("Accept", DESCRIPTION_ACCEPT).GET(),
+                HttpRequest.newBuilder(url).timeout(requestTimeout).header("Accept", StorageDescription.ACCEPT).GET(),
                 BodyHandlers.ofByteArray());
     }
 
-    private static boolean hasType(JsonValue type, String wanted) {
-        if (type instanceof JsonString s) {
-            return matchesType(s.getString(), wanted);
+    /**
+     * The {@code MoveResource} capability of the mounted storage, or {@code null} if it has none
+     * or its description could not be read. The storage is the target of the root's
+     * {@code Link: rel="https://www.w3.org/ns/lws#storage"}; its description is read once (a
+     * request that fails without an HTTP answer is retried on the next call).
+     */
+    private StorageDescription.MoveCapability moveCapability() {
+        if (moveCapabilityKnown) {
+            return moveCapability;
         }
-        if (type instanceof JsonArray a) {
-            for (JsonValue v : a) {
-                if (v instanceof JsonString s && matchesType(s.getString(), wanted)) {
-                    return true;
-                }
+        synchronized (moveCapabilityLock) {
+            if (moveCapabilityKnown) {
+                return moveCapability;
             }
+            try {
+                HttpResponse<Void> h = head(base);
+                URI storage = is2xx(h.statusCode()) ? Links.first(h.headers(), h.uri(), LWS.storage.getURI()) : null;
+                StorageDescription sd = storage == null ? null : readStorageDescription(storage);
+                moveCapability = sd == null ? null : sd.move();
+                moveCapabilityKnown = true;
+                if (storage == null) {
+                    log.debug("{} names no storage; moving between directories copies", base);
+                } else if (moveCapability == null) {
+                    log.debug("Storage {} describes no MoveResource capability; moving between directories copies", storage);
+                }
+            } catch (LWSException e) {
+                log.debug("Could not read the storage description of {}: {}", base, e.getMessage());
+                return null;
+            }
+            return moveCapability;
         }
-        return false;
     }
 
-    private static boolean matchesType(String t, String wanted) {
-        return t.equals(wanted) || t.equals("lws:" + wanted) || t.equals(LWS.NS + wanted);
+    /**
+     * The description at {@code storage}, or {@code null} if it serves none (or refuses it). A
+     * description on another origin is read without credentials: they are only ever sent to the
+     * base's origin.
+     */
+    private StorageDescription readStorageDescription(URI storage) {
+        HttpRequest.Builder b = baseBuilder(storage).header("Accept", StorageDescription.ACCEPT).GET();
+        HttpResponse<byte[]> r;
+        if (isSameOrigin(storage)) {
+            r = send("GET", storage, b, BodyHandlers.ofByteArray());
+        } else {
+            try {
+                r = http.send(b.build(), BodyHandlers.ofByteArray());
+            } catch (IOException e) {
+                throw new LWSException(LWSException.Kind.IO, "GET " + storage + " failed: " + e.getMessage(), e);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                throw new LWSException(LWSException.Kind.IO, "GET " + storage + " interrupted", e);
+            }
+        }
+        if (!is2xx(r.statusCode())) {
+            log.debug("Storage description {}: HTTP {}", storage, r.statusCode());
+            return null;
+        }
+        try {
+            return StorageDescription.parse(r.body(), r.uri());
+        } catch (LWSException invalid) {
+            log.warn("{}", invalid.getMessage());
+            return null;
+        }
     }
 
     // ------------------------------------------------------------------ navigation
@@ -748,14 +784,21 @@ public final class LWSClient {
      */
     private String etagAfterWrite(URI uri, HttpHeaders writeHeaders) {
         Optional<String> etag = writeHeaders.firstValue("ETag");
-        if (etag.isPresent()) {
-            return etag.get();
-        }
+        return etag.isPresent() ? etag.get() : currentEtag(uri);
+    }
+
+    /** The current {@code ETag} of the resource at {@code path}, or {@code null} if it has none or is gone. */
+    public String etag(String path) {
+        URI uri = resolve(path);
+        return uri == null ? null : currentEtag(uri);
+    }
+
+    private String currentEtag(URI uri) {
         try {
             HttpResponse<Void> r = head(uri);
             return is2xx(r.statusCode()) ? r.headers().firstValue("ETag").orElse(null) : null;
         } catch (LWSException e) {
-            log.debug("Could not read the ETag of {} after writing it: {}", uri, e.getMessage());
+            log.debug("Could not read the ETag of {}: {}", uri, e.getMessage());
             return null;
         }
     }
@@ -924,6 +967,207 @@ public final class LWSClient {
             return false;
         }
         throw LWSException.fromStatus(sc, path);
+    }
+
+    // ------------------------------------------------------------------ moving
+
+    /** A resource's linkset: where it is, its ETag, and the JSON Pointer to (and value of) the target of its {@code up} link. */
+    record Linkset(URI uri, String etag, String upPointer, String upHref) {}
+
+    /**
+     * Whether the storage lets clients move a resource of this kind into another container: its
+     * description has a {@code MoveResource} capability that applies to it (LWS core, Storage
+     * Capabilities). Without one, clients must not assume that the {@code up} link can be changed.
+     */
+    public boolean canMove(boolean container) {
+        StorageDescription.MoveCapability m = moveCapability();
+        return m != null && m.appliesTo(container);
+    }
+
+    /**
+     * Move the resource at {@code path} into the container at {@code destination}, under the same
+     * name, by changing its {@code up} link (LWS core, Moving Resources). Its linkset is read and
+     * patched with a JSON Patch ({@code application/json-patch+json}) that tests the {@code up}
+     * target read and replaces it with the destination, conditional on the linkset's ETag. The
+     * server moves it atomically, a container with everything in it, keeping its content and other
+     * links, and its URI unless the server does not preserve identifiers, in which case the
+     * response gives the new one. Call it only when {@link #canMove} says so.
+     *
+     * @return where the resource is now, with a moved data resource's {@code ETag}; or {@code null}
+     *         if the server refused it as a move it does not make (nothing moved; copy instead)
+     * @throws LWSException {@link LWSException.Kind#NOT_FOUND} if the resource is gone,
+     *                      {@link LWSException.Kind#FORBIDDEN} if the move is not permitted
+     */
+    public Stored move(String path, boolean container, String destination) {
+        URI uri = resolve(path);
+        if (uri == null) {
+            throw new LWSException(LWSException.Kind.NOT_FOUND, "No such resource: " + path);
+        }
+        URI dest = resolveContainer(destination);
+        for (int attempt = 1; ; attempt++) {
+            Linkset ls = readLinkset(path, uri);
+            if (ls == null) {
+                return null;
+            }
+            if (attempt > 1 && sameResource(dest, resolveOrNull(ls.uri(), ls.upHref()))) {
+                return moved(path, container, destination, uri);   // the earlier PATCH did apply
+            }
+            String patch = Json.createArrayBuilder()
+                    .add(Json.createObjectBuilder().add("op", "test").add("path", ls.upPointer()).add("value", ls.upHref()))
+                    .add(Json.createObjectBuilder().add("op", "replace").add("path", ls.upPointer()).add("value", dest.toString()))
+                    .build().toString();
+            HttpRequest.Builder b = baseBuilder(ls.uri()).header("Content-Type", JSON_PATCH)
+                    .method("PATCH", BodyPublishers.ofString(patch, StandardCharsets.UTF_8));
+            if (ls.etag() != null && !ls.etag().startsWith("W/")) {
+                b.header("If-Match", ls.etag());   // a weak one never matches; the test op still guards
+            }
+            HttpResponse<byte[]> r = send("PATCH", ls.uri(), b, BodyHandlers.ofByteArray());
+            int sc = r.statusCode();
+            if (is2xx(sc)) {
+                return moved(path, container, destination, movedUri(uri, dest, r));
+            }
+            if (sc == 412 && attempt == 1) {
+                continue;   // the linkset changed since it was read: read it again
+            }
+            if (sc == 412) {
+                throw new LWSException(LWSException.Kind.CONFLICT, path + " kept changing on the server; not moved");
+            }
+            if (isMissing(sc)) {
+                forget(path);
+                throw new LWSException(LWSException.Kind.NOT_FOUND, "No such resource: " + path);
+            }
+            if (sc == 400 || sc == 405 || sc == 409 || sc == 415 || sc == 422 || sc == 428 || sc == 501) {
+                log.info("The server refused to move {} into {} (HTTP {}); copying it instead", path, destination, sc);
+                return null;
+            }
+            throw LWSException.fromStatus(sc, path);
+        }
+    }
+
+    /**
+     * The linkset of the resource at {@code uri}, found through its {@code Link: rel="linkset"}, or
+     * {@code null} if it has none this client can update: on another origin, not readable as
+     * {@code application/linkset+json}, or without an {@code up} link of the resource.
+     */
+    private Linkset readLinkset(String path, URI uri) {
+        HttpResponse<Void> h = head(uri);
+        if (isMissing(h.statusCode())) {
+            forget(path);
+            throw new LWSException(LWSException.Kind.NOT_FOUND, "No such resource: " + path);
+        }
+        if (!is2xx(h.statusCode())) {
+            throw LWSException.fromStatus(h.statusCode(), path);
+        }
+        URI linkset = Links.first(h.headers(), h.uri(), "linkset");
+        if (linkset == null || !isSameOrigin(linkset)) {
+            log.info("{} has no linkset this client can update; copying it instead", path);
+            return null;
+        }
+        HttpResponse<byte[]> r = send("GET", linkset, baseBuilder(linkset).header("Accept", LINKSET_ACCEPT).GET(),
+                BodyHandlers.ofByteArray());
+        int sc = r.statusCode();
+        if (sc == 401 || sc == 403) {
+            throw LWSException.fromStatus(sc, "the linkset of " + path);
+        }
+        if (!is2xx(sc)) {
+            log.info("Could not read the linkset of {} (HTTP {}); copying it instead", path, sc);
+            return null;
+        }
+        Linkset ls = parseLinkset(r.body(), r.uri(), uri, r.headers().firstValue("ETag").orElse(null));
+        if (ls == null) {
+            log.info("The linkset of {} has no up link to change; copying it instead", path);
+        }
+        return ls;
+    }
+
+    /**
+     * Find the {@code up} link of {@code resource} in a linkset document (RFC 9264): the first
+     * target with an {@code href} in the link context anchored at the resource (anchors resolve
+     * against the linkset's URI), or in the only context if it has no anchor. JSON Patch addresses
+     * it by position, which the linkset's ETag and a {@code test} op keep valid.
+     */
+    static Linkset parseLinkset(byte[] body, URI linksetUri, URI resource, String etag) {
+        JsonValue doc;
+        try (JsonReader reader = Json.createReader(new ByteArrayInputStream(body))) {
+            doc = reader.readValue();
+        } catch (RuntimeException malformed) {
+            return null;
+        }
+        if (!(doc instanceof JsonObject o) || !(o.get("linkset") instanceof JsonArray contexts)) {
+            return null;
+        }
+        for (int i = 0; i < contexts.size(); i++) {
+            if (!(contexts.get(i) instanceof JsonObject ctx)) {
+                continue;
+            }
+            JsonValue anchor = ctx.get("anchor");
+            boolean describes = anchor == null ? contexts.size() == 1
+                    : anchor instanceof JsonString a && sameResource(resource, resolveOrNull(linksetUri, a.getString()));
+            if (!describes) {
+                continue;
+            }
+            if (ctx.get("up") instanceof JsonArray up) {
+                for (int j = 0; j < up.size(); j++) {
+                    if (up.get(j) instanceof JsonObject target && target.get("href") instanceof JsonString href) {
+                        return new Linkset(linksetUri, etag, "/linkset/" + i + "/up/" + j + "/href", href.getString());
+                    }
+                }
+            }
+            return null;
+        }
+        return null;
+    }
+
+    /**
+     * A resource's URI after a move: unchanged, unless the server answered with the updated
+     * linkset ({@code 200}), whose link context with an {@code up} link to {@code dest} is anchored
+     * at the new one. That is how a server that does not preserve identifiers reports them.
+     */
+    private static URI movedUri(URI uri, URI dest, HttpResponse<byte[]> r) {
+        if (r.statusCode() != 200 || r.body() == null || r.body().length == 0) {
+            return uri;
+        }
+        URI base = r.headers().firstValue("Content-Location").map(cl -> resolveOrNull(r.uri(), cl.trim())).orElse(r.uri());
+        JsonValue doc;
+        try (JsonReader reader = Json.createReader(new ByteArrayInputStream(r.body()))) {
+            doc = reader.readValue();
+        } catch (RuntimeException malformed) {
+            return uri;
+        }
+        if (!(doc instanceof JsonObject o) || !(o.get("linkset") instanceof JsonArray contexts)) {
+            return uri;
+        }
+        for (JsonValue v : contexts) {
+            if (v instanceof JsonObject ctx && ctx.get("anchor") instanceof JsonString a && ctx.get("up") instanceof JsonArray up) {
+                for (JsonValue t : up) {
+                    if (t instanceof JsonObject target && target.get("href") instanceof JsonString href
+                            && sameResource(dest, resolveOrNull(base, href.getString()))) {
+                        URI moved = resolveOrNull(base, a.getString());
+                        return moved != null ? moved : uri;
+                    }
+                }
+            }
+        }
+        return uri;
+    }
+
+    /** Record a completed move of {@code path} into {@code destination}, where it now has {@code newUri}. */
+    private Stored moved(String path, boolean container, String destination, URI newUri) {
+        String name = nameOf(path);
+        String wanted = childPath(destination, name);
+        forget(path);
+        invalidateListing(destination);
+        if (!isSameOrigin(newUri)) {
+            log.warn("The server moved {} to {}, outside the storage's origin; it will not be shown", path, newUri);
+            return new Stored(wanted, null);
+        }
+        String actualName = lastSegment(newUri);
+        String newPath = actualName != null ? childPath(destination, actualName) : wanted;
+        if (!newPath.equals(wanted)) {
+            log.warn("The server moved {} to {} instead of {}", path, newPath, wanted);
+        }
+        nodes.put(newPath, new Node(newUri, container));
+        return new Stored(newPath, container ? null : currentEtag(newUri));
     }
 
     // ------------------------------------------------------------------ cache upkeep
@@ -1141,6 +1385,25 @@ public final class LWSClient {
             return uri.getPort();
         }
         return "https".equalsIgnoreCase(uri.getScheme()) ? 443 : 80;
+    }
+
+    /** Whether two URIs name the same resource: scheme and host compared case-insensitively, a default port dropped, and nothing else. */
+    static boolean sameResource(URI a, URI b) {
+        return a != null && b != null && a.isAbsolute() && b.isAbsolute()
+                && a.getScheme().equalsIgnoreCase(b.getScheme())
+                && a.getHost() != null && b.getHost() != null && a.getHost().equalsIgnoreCase(b.getHost())
+                && effectivePort(a) == effectivePort(b)
+                && Objects.equals(a.getRawUserInfo(), b.getRawUserInfo())
+                && Objects.equals(a.getRawPath(), b.getRawPath())
+                && Objects.equals(a.getRawQuery(), b.getRawQuery());
+    }
+
+    private static URI resolveOrNull(URI base, String ref) {
+        try {
+            return base.resolve(ref.trim());
+        } catch (IllegalArgumentException malformed) {
+            return null;
+        }
     }
 
     /**

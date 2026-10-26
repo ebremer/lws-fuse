@@ -9,8 +9,8 @@ import org.apache.jena.rdf.model.ResourceFactory;
  *
  * <p>Project-local vocabulary constants (a drop-in for the terms formerly provided by
  * {@code halcyon-core}), so the LWS client depends only on Jena, not on that artifact. Current as
- * of the LWS 1.0 vocabulary at w3c/lws-protocol {@code ef02548} (2026-10-05); member metadata
- * now reuses {@code schema:size}, {@code dcterms:modified} and {@code dcterms:format}.
+ * of the LWS 1.0 vocabulary at w3c/lws-protocol {@code 181ed0d} (2026-10-23); member metadata
+ * reuses {@code schema:size}, {@code dcterms:modified} and {@code dcterms:format}.
  *
  * @see <a href="https://w3c.github.io/lws-protocol/lws10-vocab/">LWS vocabulary</a>
  */
@@ -32,11 +32,17 @@ public final class LWS {
     public static final Resource Storage = ResourceFactory.createResource(NS + "Storage");
     public static final Resource StorageRoot = ResourceFactory.createResource(NS + "StorageRoot");
     public static final Resource OpenIdProvider = ResourceFactory.createResource(NS + "OpenIdProvider");
+    /** A storage capability: clients may change a resource's {@code up} link, moving it between containers. */
+    public static final Resource MoveResource = ResourceFactory.createResource(NS + "MoveResource");
 
     // Properties
     public static final Property items = ResourceFactory.createProperty(NS + "items");
     public static final Property totalItems = ResourceFactory.createProperty(NS + "totalItems");
     public static final Property capability = ResourceFactory.createProperty(NS + "capability");
+    /** The kinds of resource ({@code DataResource}, {@code Container}) a {@link #MoveResource} capability applies to. */
+    public static final Property appliesTo = ResourceFactory.createProperty(NS + "appliesTo");
+    /** Whether a storage keeps the URI of a moved resource. */
+    public static final Property preservesIdentifier = ResourceFactory.createProperty(NS + "preservesIdentifier");
     /** Also the link relation that points from any storage resource to its storage. */
     public static final Property storage = ResourceFactory.createProperty(NS + "storage");
 

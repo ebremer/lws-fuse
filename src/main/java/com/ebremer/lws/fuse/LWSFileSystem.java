@@ -71,7 +71,9 @@ import static jnr.ffi.Platform.OS.WINDOWS;
  *   create     -&gt; POST to the parent (Slug), on first close
  *   mkdir      -&gt; POST to the parent (Slug, Link: lws:Container)
  *   unlink     -&gt; DELETE resource   rmdir    -&gt; DELETE container
- *   rename     -&gt; GET + POST/PUT + DELETE (a directory: copied entry by entry, then deleted)
+ *   rename     -&gt; into another directory, same name, where the storage can move resources:
+ *                 PATCH the linkset's up link; otherwise GET + POST/PUT + DELETE (a directory:
+ *                 copied entry by entry, then deleted)
  * </pre>
  *
  * <p>Because HTTP offers no random-access write, a resource opened for writing is buffered in
@@ -531,6 +533,19 @@ public class LWSFileSystem extends FuseStubFS {
             if (moving != null) {
                 upload(moving);   // upload pending edits under the old name first
             }
+            LWSClient.Stored moved = target == null ? serverMove(oldpath, newpath, false) : null;
+            if (moved != null) {
+                // Handles open on the moved file follow it; its content is unchanged.
+                if (moving != null) {
+                    openFiles.remove(oldpath, moving);
+                    moving.moveTo(moved.path(), null, moved.etag());
+                    openFiles.put(moved.path(), moving);
+                }
+                invalidate(oldpath);
+                invalidate(newpath);
+                invalidate(moved.path());
+                return 0;
+            }
             Copy copy = copyFile(oldpath, newpath);
             if (copy == null) {
                 return -ErrorCodes.ENOENT();
@@ -563,6 +578,26 @@ public class LWSFileSystem extends FuseStubFS {
             log.error("rename {} -> {}", oldpath, newpath, e);
             return -ErrorCodes.EIO();
         }
+    }
+
+    /**
+     * Move a file or directory into another directory on the server, if it keeps its name and the
+     * storage moves resources of its kind between containers (LWS core, Moving Resources): one
+     * atomic change of its {@code up} link, which keeps its URI, content and other links. LWS has
+     * no rename, so a new name is always a copy.
+     *
+     * @return where it now is, or {@code null} if it was not moved (the caller copies instead)
+     */
+    private LWSClient.Stored serverMove(String oldpath, String newpath, boolean directory) {
+        if (parentOf(oldpath).equals(parentOf(newpath)) || !nameOf(oldpath).equals(nameOf(newpath))
+                || openFiles.containsKey(newpath) || !client.canMove(directory)) {
+            return null;
+        }
+        LWSClient.Stored moved = client.move(oldpath, directory, parentOf(newpath));
+        if (moved != null && !moved.path().equals(newpath)) {
+            log.warn("Moved {}, but the server stored it as {}", oldpath, moved.path());
+        }
+        return moved;
     }
 
     /** What a file copy left on the server: where, with which media type, and its new ETag. */
@@ -599,12 +634,13 @@ public class LWSFileSystem extends FuseStubFS {
     }
 
     /**
-     * Rename a directory by copying its tree to the new name and then deleting the original.
-     * LWS has no move, and a plain {@code EXDEV} (let the caller copy) works for {@code mv} but
-     * makes Explorer and most Windows programs fail outright. Guarded: a tree of more than
-     * {@link #MAX_DIRECTORY_RENAME_ENTRIES} entries is refused with {@code EXDEV}; the original
-     * is only deleted once everything was copied, so a failure part-way leaves it intact (plus a
-     * partial copy at the new name, which is reported).
+     * Rename a directory. Into another directory under the same name, a storage that moves
+     * containers does it in one request ({@link #serverMove}). Otherwise its tree is copied to the
+     * new name and the original deleted: a plain {@code EXDEV} (let the caller copy) works for
+     * {@code mv} but makes Explorer and most Windows programs fail outright. Guarded: a tree of
+     * more than {@link #MAX_DIRECTORY_RENAME_ENTRIES} entries is refused with {@code EXDEV}; the
+     * original is only deleted once everything was copied, so a failure part-way leaves it intact
+     * (plus a partial copy at the new name, which is reported).
      */
     private int renameDirectory(String oldpath, String newpath) {
         if (newpath.startsWith(oldpath + "/")) {
@@ -619,17 +655,33 @@ public class LWSFileSystem extends FuseStubFS {
                 return -ErrorCodes.ENOTEMPTY();
             }
         }
+        String oldPrefix = oldpath + "/";
+        for (OpenFile f : List.copyOf(openFiles.values())) {
+            if (f.path().startsWith(oldPrefix)) {
+                upload(f);   // move or copy the latest content
+            }
+        }
+        LWSClient.Stored moved = target == null ? serverMove(oldpath, newpath, true) : null;
+        if (moved != null) {
+            // Open files inside follow their directory; their content is unchanged.
+            String newPrefix = moved.path() + "/";
+            for (Map.Entry<String, OpenFile> e : List.copyOf(openFiles.entrySet())) {
+                String p = e.getKey();
+                OpenFile f = e.getValue();
+                if (p.startsWith(oldPrefix) && openFiles.remove(p, f)) {
+                    String to = newPrefix + p.substring(oldPrefix.length());
+                    f.moveTo(to, null, client.etag(to));
+                    openFiles.put(to, f);
+                }
+            }
+            clearCaches();
+            return 0;
+        }
         List<LWSClient.Member> tree = new ArrayList<>();   // relative names, parents before children
         if (!walk(oldpath, "", tree)) {
             log.info("Not renaming {}: more than {} entries; reporting a cross-device rename instead",
                     oldpath, MAX_DIRECTORY_RENAME_ENTRIES);
             return -ErrorCodes.EXDEV();
-        }
-        String oldPrefix = oldpath + "/";
-        for (OpenFile f : List.copyOf(openFiles.values())) {
-            if (f.path().startsWith(oldPrefix)) {
-                upload(f);   // copy the latest content
-            }
         }
         Map<String, Copy> copies = new HashMap<>();
         int copied = 0;

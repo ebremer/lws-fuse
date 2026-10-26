@@ -34,7 +34,10 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
-/** LWS authorization: 401 challenge → authorization server metadata → token exchange (LWS core §Authorization). */
+/**
+ * LWS authorization: 401 challenge → protected resource metadata and storage description, checked
+ * → authorization server metadata → token exchange (LWS core §Authorization).
+ */
 class LwsAuthProviderTest {
 
     private static final String TOKEN_EXCHANGE = "urn:ietf:params:oauth:grant-type:token-exchange";
@@ -72,13 +75,105 @@ class LwsAuthProviderTest {
         assertEquals(1, as.tokenRequests.size());
         Map<String, String> form = as.tokenRequests.get(0).form();
         assertEquals(TOKEN_EXCHANGE, form.get("grant_type"));
-        assertEquals(storage.base().toString(), form.get("resource"), "resource is the challenge's realm");
+        assertEquals(storage.storageDescription().toString(), form.get("resource"), "resource is the storage the 401 links to");
         assertEquals("the-credential", form.get("subject_token"));
         assertEquals(CredentialSource.JWT, form.get("subject_token_type"));
 
+        storage.putFile("/alice/sub/b.txt", "b");
         client.readAll("/a.txt");
         client.stat("/a.txt");
-        assertEquals(1, as.tokenRequests.size(), "the access token is reused within the realm");
+        client.readAll("/sub/b.txt");
+        assertEquals(1, as.tokenRequests.size(), "the access token is reused within the storage");
+        assertEquals(1, metadataReads(), "and sent ahead: no other request was refused");
+    }
+
+    @Test
+    void theChallengeOfTheDraftsUpTo20261005IsStillFollowed() {
+        storage.asUriChallenge = true;
+        LWSClient client = client(provider(null, null));
+
+        assertEquals("secret", new String(client.readAll("/a.txt"), UTF_8));
+        assertEquals(storage.base().toString(), as.tokenRequests.get(0).form().get("resource"), "resource is the realm");
+        assertEquals(0, metadataReads());
+    }
+
+    // ------------------------------------------------------------------ discovery validation (RFC 9728)
+
+    @Test
+    void resourceMetadataOnAnotherOriginIsNotUsed() {
+        // The same server under another host name: it would serve metadata naming the requested
+        // URI, so only the origin check stands in the way.
+        storage.resourceMetadataUrl = storage.base().resolve("/.well-known/oauth-protected-resource/alice/").toString()
+                .replace("127.0.0.1", "localhost");
+        assertRefused();
+        assertEquals(0, metadataReads(), "not even fetched");
+    }
+
+    @Test
+    void metadataDescribingAnotherResourceIsNotUsed() {
+        storage.metadataResource = storage.base() + "other.txt";
+        assertRefused();
+    }
+
+    @Test
+    void aStorageWhoseRootIsOnAnotherOriginIsNotUsed() {
+        storage.descriptionRoot = storage.base().toString().replace("127.0.0.1", "localhost");
+        assertRefused();
+    }
+
+    @Test
+    void a401ThatLinksNoStorageIsNotActedOn() {
+        storage.storageLinkOn401 = "";
+        assertRefused();
+    }
+
+    @Test
+    void metadataNamingNoAuthorizationServerIsNotUsed() {
+        storage.metadataAuthorizationServers = "[]";
+        assertRefused();
+    }
+
+    @Test
+    void theFirstAcceptableAuthorizationServerOfTheMetadataIsUsed() {
+        storage.metadataAuthorizationServers = "[\"http://as.elsewhere.example\",\"" + as.issuer() + "\"]";   // plain http: refused
+        assertEquals("secret", new String(client(provider(null, null)).readAll("/a.txt"), UTF_8));
+        assertEquals(1, as.tokenRequests.size());
+    }
+
+    @Test
+    void aUriOutsideTheStorageGetsTheTokenItsChallengeLedTo() {
+        // URIs are opaque: the root (and the storage) need not contain every resource's URI.
+        storage.descriptionRoot = storage.base().resolve("/elsewhere/").toString();
+        LWSClient client = client(provider(null, null));
+
+        assertEquals("secret", new String(client.readAll("/a.txt"), UTF_8), "the retry carried the token");
+        client.readAll("/a.txt");
+        assertEquals(1, as.tokenRequests.size());
+    }
+
+    @Test
+    void anOriginThatSentResourceMetadataCannotFallBackToTheEarlierChallenge() {
+        LwsAuthProvider provider = provider(null, null);
+        provider.minTokenAgeForRenewal = Duration.ZERO;
+        LWSClient client = client(provider);
+        client.readAll("/a.txt");
+
+        storage.asUriChallenge = true;   // as if to downgrade the client
+        storage.requiredToken = "AT-2";
+        LWSException e = assertThrows(LWSException.class, () -> client.readAll("/a.txt"));
+        assertEquals(LWSException.Kind.FORBIDDEN, e.kind());
+        assertEquals(1, as.tokenRequests.size());
+    }
+
+    @Test
+    void resourceIdentity() {
+        URI requested = URI.create("https://storage.example/s1/a.txt");
+        assertTrue(LwsAuthProvider.sameResource("HTTPS://Storage.Example:443/s1/a.txt", requested));
+        assertFalse(LwsAuthProvider.sameResource("https://storage.example/s1/a.txt/", requested));
+        assertFalse(LwsAuthProvider.sameResource("https://storage.example/s1/A.txt", requested));
+        assertFalse(LwsAuthProvider.sameResource("https://storage.example/s1/a.txt?x", requested));
+        assertFalse(LwsAuthProvider.sameResource("https://storage.example:8443/s1/a.txt", requested));
+        assertFalse(LwsAuthProvider.sameResource("/s1/a.txt", requested));
     }
 
     @Test
@@ -101,6 +196,8 @@ class LwsAuthProviderTest {
         storage.requiredToken = "AT-2";   // AT-1 revoked
         assertEquals("secret", new String(client.readAll("/a.txt"), UTF_8));
         assertEquals(2, as.tokenRequests.size());
+        assertEquals(2, metadataReads(), "each 401 is checked again");
+        assertEquals(1, storage.count("GET", "/storage"), "the storage description is read once");
     }
 
     @Test
@@ -115,7 +212,8 @@ class LwsAuthProviderTest {
     }
 
     @Test
-    void aRealmThatDoesNotContainTheRequestIsRefused() {
+    void anEarlierDraftRealmThatDoesNotContainTheRequestIsRefused() {
+        storage.asUriChallenge = true;
         storage.realm = URI.create(storage.base().resolve("/bob/").toString());
         LWSException e = assertThrows(LWSException.class, () -> client(provider(null, null)).readAll("/a.txt"));
         assertEquals(LWSException.Kind.FORBIDDEN, e.kind());
@@ -151,13 +249,25 @@ class LwsAuthProviderTest {
 
     @Test
     void anOriginThatUsesLwsAuthorizationIsNeverGivenTheCredentialDirectly() {
+        LwsAuthProvider provider = provider(AuthProvider.bearer("direct"), null);
+        assertEquals("secret", new String(client(provider).readAll("/a.txt"), UTF_8));   // through the LWS challenge
+
+        storage.authorizationServer = null;   // now a bare challenge, as if to downgrade the client
+        storage.requiredToken = "direct";
+        LWSException e = assertThrows(LWSException.class, () -> client(provider).readAll("/a.txt"));
+        assertEquals(LWSException.Kind.FORBIDDEN, e.kind(), "the credential is still not presented directly on this origin");
+    }
+
+    @Test
+    void anOriginThatUsedAnEarlierDraftChallengeIsNeverGivenTheCredentialDirectly() {
+        storage.asUriChallenge = true;
         storage.putFile("/alice/sub/b.txt", "b");
         storage.realm = storage.base().resolve("sub/");
         LwsAuthProvider provider = provider(AuthProvider.bearer("direct"), null);
         LWSClient inRealm = new LWSClient(storage.base().resolve("sub/"), provider);
         assertEquals("b", new String(inRealm.readAll("/b.txt"), UTF_8));   // through the LWS challenge
 
-        storage.authorizationServer = null;   // now a bare challenge, as if to downgrade the client
+        storage.authorizationServer = null;
         storage.requiredToken = "direct";
         LWSException e = assertThrows(LWSException.class, () -> client(provider).readAll("/a.txt"));
         assertEquals(LWSException.Kind.FORBIDDEN, e.kind(),
@@ -166,6 +276,14 @@ class LwsAuthProviderTest {
 
     @Test
     void aLaterChallengeIsUsedWhenAnEarlierOneIsNotAcceptable() {
+        storage.extraChallenge = "Bearer resource_metadata=\"https://elsewhere.example/.well-known/oauth-protected-resource\"";
+        assertEquals("secret", new String(client(provider(null, null)).readAll("/a.txt"), UTF_8));
+        assertEquals(1, as.tokenRequests.size());
+    }
+
+    @Test
+    void aLaterEarlierDraftChallengeIsUsedWhenAnEarlierOneIsNotAcceptable() {
+        storage.asUriChallenge = true;
         storage.extraChallenge = "Bearer as_uri=\"https://elsewhere.example\", realm=\"" + storage.base() + "\"";
         LwsAuthProvider pinned = new LwsAuthProvider(HttpClient.newHttpClient(), credential, null,
                 Duration.ofSeconds(5), as.issuer());
@@ -345,6 +463,18 @@ class LwsAuthProviderTest {
         assertEquals("ES256 PS256", cs.get(1).param("algs"));
         assertEquals("Basic", cs.get(2).scheme());
         assertNull(cs.get(2).param("realm"));
+    }
+
+    /** The request is refused, and no credential went to any authorization server. */
+    private void assertRefused() {
+        LWSException e = assertThrows(LWSException.class, () -> client(provider(null, null)).readAll("/a.txt"));
+        assertEquals(LWSException.Kind.FORBIDDEN, e.kind());
+        assertTrue(as.tokenRequests.isEmpty(), "no credential was sent");
+    }
+
+    /** How many times protected resource metadata was read. */
+    private long metadataReads() {
+        return storage.requests.stream().filter(r -> r.startsWith("GET /.well-known/oauth-protected-resource/")).count();
     }
 
     private LwsAuthProvider provider(AuthProvider fallback, URI pinned) {

@@ -12,12 +12,13 @@ import java.util.Map;
 /**
  * Parses HTTP {@code Link} headers (RFC 8288), which LWS uses for pagination
  * ({@code rel="next"}), resource types ({@code rel="type"}), containment ({@code rel="up"}) and
- * the storage ({@code rel="https://www.w3.org/ns/lws#storage"}). The client follows {@code next}
- * and reads {@code type}.
+ * the storage ({@code rel="https://www.w3.org/ns/lws#storage"}). The client follows {@code next},
+ * reads {@code type}, and follows {@code linkset} and the storage link to move resources and to
+ * check a {@code 401}'s authorization server discovery.
  *
  * @author Erich Bremer
  */
-final class Links {
+public final class Links {
 
     /** One link: its target (resolved against the response URI), relation types and other parameters. */
     record Link(URI target, List<String> rels, Map<String, String> params) {
@@ -44,7 +45,7 @@ final class Links {
     }
 
     /** The target of the first link with relation {@code rel}, or {@code null}. */
-    static URI first(HttpHeaders headers, URI requestUri, String rel) {
+    public static URI first(HttpHeaders headers, URI requestUri, String rel) {
         for (Link l : parse(headers, requestUri)) {
             if (l.hasRel(rel)) {
                 return l.target();

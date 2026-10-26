@@ -468,6 +468,104 @@ class LWSClientTest {
         assertEquals(LWSException.Kind.INVALID, e.kind());
     }
 
+    @Test
+    void aMoveCapabilityIsReadFromTheStorageDescription() {
+        StorageDescription sd = StorageDescription.parse(("{\"id\":\"https://s.example/\",\"type\":[\"Storage\"],"
+                + "\"capability\":{\"type\":\"lws:MoveResource\",\"appliesTo\":\"Container\"},"
+                + "\"service\":{\"type\":\"StorageRoot\",\"serviceEndpoint\":\"root/\"}}").getBytes(UTF_8),
+                URI.create("https://s.example/"));
+        assertEquals(URI.create("https://s.example/root/"), sd.storageRoot());
+        assertFalse(sd.move().appliesTo(false), "appliesTo names only containers");
+        assertTrue(sd.move().appliesTo(true));
+        assertNull(sd.move().preservesIdentifier());
+
+        StorageDescription dataOnly = StorageDescription.parse(("{\"type\":\"Storage\",\"capability\":[{\"type\":\"MoveResource\","
+                + "\"preservesIdentifier\":true}],\"service\":[{\"type\":\"StorageRoot\",\"serviceEndpoint\":\"https://s.example/\"}]}")
+                .getBytes(UTF_8), URI.create("https://s.example/"));
+        assertTrue(dataOnly.move().appliesTo(false), "without appliesTo, data resources only");
+        assertFalse(dataOnly.move().appliesTo(true));
+        assertEquals(Boolean.TRUE, dataOnly.move().preservesIdentifier());
+    }
+
+    // ------------------------------------------------------------------ moving (LWS core, Moving Resources)
+
+    @Test
+    void nothingIsMovableWithoutAMoveCapability() {
+        assertFalse(client.canMove(false));
+        assertFalse(client.canMove(true));
+    }
+
+    @Test
+    void aResourceIsMovedByPatchingItsUpLink() {
+        server.allowMoves(false, true);
+        server.putFile("/alice/a/x.txt", "x");
+        server.mkdir("/alice/b/");
+        assertTrue(client.canMove(false));
+        assertFalse(client.canMove(true), "containers are not in appliesTo");
+
+        LWSClient.Stored moved = client.move("/a/x.txt", false, "/b");
+        assertEquals("/b/x.txt", moved.path());
+        assertEquals("/alice/a/x.txt", server.memberNamed("/alice/b/", "x.txt"), "moved, under the same URI");
+        assertEquals("x", server.content("/alice/a/x.txt"));
+        assertNotNull(moved.etag());
+        assertEquals(1, server.count("PATCH", "/alice/a/x.txt.meta"));
+        assertEquals(0, server.count("POST") + server.count("DELETE") + server.count("PUT"));
+        assertTrue(client.list("/a").isEmpty());
+        assertEquals("x", new String(client.readAll("/b/x.txt"), UTF_8));
+    }
+
+    @Test
+    void aContainerMovesWithEverythingInIt() {
+        server.allowMoves(true, true);
+        server.putFile("/alice/d/sub/f.txt", "f");
+        server.mkdir("/alice/e/");
+
+        assertEquals("/e/d", client.move("/d", true, "/e").path());
+        assertEquals("f", new String(client.readAll("/e/d/sub/f.txt"), UTF_8));
+        assertNull(client.stat("/d"));
+    }
+
+    @Test
+    void aServerThatDoesNotPreserveIdentifiersReportsTheNewOne() {
+        server.allowMoves(true, false);
+        server.putFile("/alice/a/x.txt", "x");
+        server.mkdir("/alice/b/");
+
+        assertEquals("/b/x.txt", client.move("/a/x.txt", false, "/b").path());
+        assertFalse(server.exists("/alice/a/x.txt"));
+        assertEquals("x", server.content("/alice/b/x.txt"));
+        assertEquals("x", new String(client.readAll("/b/x.txt"), UTF_8));
+    }
+
+    @Test
+    void aMoveTheServerRefusesChangesNothing() {
+        server.allowMoves(true, true);
+        server.moveStatus = 409;
+        server.putFile("/alice/a/x.txt", "x");
+        server.mkdir("/alice/b/");
+
+        assertNull(client.move("/a/x.txt", false, "/b"), "the caller copies instead");
+        assertEquals("/alice/a/x.txt", server.memberNamed("/alice/a/", "x.txt"));
+    }
+
+    @Test
+    void theUpLinkIsFoundInTheLinkContextOfTheResource() {
+        URI linkset = URI.create("https://s.example/meta/1");
+        byte[] doc = ("{\"linkset\":[{\"anchor\":\"/other\",\"up\":[{\"href\":\"/c/\"}]},"
+                + "{\"anchor\":\"https://s.example/r\",\"type\":[{\"href\":\"x\"}],\"up\":[{\"title\":\"no href\"},{\"href\":\"/a/\"}]}]}")
+                .getBytes(UTF_8);
+        LWSClient.Linkset ls = LWSClient.parseLinkset(doc, linkset, URI.create("https://s.example/r"), "\"e1\"");
+        assertEquals("/linkset/1/up/1/href", ls.upPointer());
+        assertEquals("/a/", ls.upHref());
+        assertEquals("\"e1\"", ls.etag());
+
+        byte[] anonymous = "{\"linkset\":[{\"up\":[{\"href\":\"/a/\"}]}]}".getBytes(UTF_8);
+        assertEquals("/linkset/0/up/0/href",
+                LWSClient.parseLinkset(anonymous, linkset, URI.create("https://s.example/r"), null).upPointer());
+        assertNull(LWSClient.parseLinkset("{\"linkset\":[{\"anchor\":\"/r\"}]}".getBytes(UTF_8), linkset,
+                URI.create("https://s.example/r"), null), "no up link to change");
+    }
+
     // ------------------------------------------------------------------ retries and errors
 
     @Test

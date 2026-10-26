@@ -4,6 +4,11 @@ import static java.nio.charset.StandardCharsets.UTF_8;
 
 import com.sun.net.httpserver.HttpExchange;
 import com.sun.net.httpserver.HttpServer;
+import jakarta.json.Json;
+import jakarta.json.JsonObject;
+import jakarta.json.JsonReader;
+import jakarta.json.JsonValue;
+import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.net.InetSocketAddress;
 import java.net.URI;
@@ -24,7 +29,7 @@ import java.util.regex.Pattern;
 
 /**
  * An in-memory LWS server for tests and manual mounts, following the LWS 1.0 core protocol
- * (w3c/lws-protocol, 2026-09):
+ * (w3c/lws-protocol, 2026-10-23):
  * <ul>
  *   <li>a container is listed as {@code application/lws+json} ({@code id}, {@code type},
  *       {@code totalItems}, {@code items} with {@code id}/{@code type}/{@code format}/{@code size}/
@@ -35,16 +40,21 @@ import java.util.regex.Pattern;
  *       {@code If-Match}; {@code DELETE} refuses non-empty containers unless {@code Depth: infinity};</li>
  *   <li>every {@code GET}/{@code HEAD} carries an {@code ETag} and {@code Link} headers for
  *       {@code type}, {@code up}, {@code linkset} and {@code lws#storage}; {@code /storage} is the
- *       storage description ({@code application/lws+cid});</li>
+ *       storage description ({@code application/lws+cid}), readable without a token;</li>
+ *   <li>{@code <resource>.meta} is its linkset ({@code application/linkset+json}); after
+ *       {@link #allowMoves}, the description has a {@code MoveResource} capability and a JSON
+ *       Patch of the {@code up} link moves the resource;</li>
  *   <li>with {@link #requiredToken} set, requests without that bearer token get {@code 401} with an
- *       LWS challenge ({@code as_uri}, {@code realm}).</li>
+ *       LWS challenge ({@code resource_metadata}, or {@code as_uri} and {@code realm} with
+ *       {@link #asUriChallenge}) and a storage link; protected resource metadata is served under
+ *       {@code /.well-known/oauth-protected-resource}.</li>
  * </ul>
  * Membership is tracked explicitly (parent links), so with {@link #flatIds} the URIs of created
  * resources do not mirror the hierarchy. {@link #legacy} switches to an earlier draft: no
  * {@code POST} (405), {@code PUT} creates, Turtle listings with in-body paging.
  *
  * <p>For a live mount, run it standalone:
- * {@code java -cp target/test-classes com.ebremer.lws.fuse.MockLwsServer [port] [flat] [legacy]}.
+ * {@code java -cp target/test-classes com.ebremer.lws.fuse.MockLwsServer [port] [flat] [legacy] [move]}.
  */
 public final class MockLwsServer implements AutoCloseable {
 
@@ -53,6 +63,7 @@ public final class MockLwsServer implements AutoCloseable {
     private static final String LAST_MODIFIED = "Wed, 01 Jan 2025 00:00:00 GMT";
     private static final String MODIFIED_ISO = "2025-01-01T00:00:00Z";
     private static final Pattern RANGE = Pattern.compile("bytes=(\\d+)-(\\d+)");
+    private static final String RESOURCE_METADATA = "/.well-known/oauth-protected-resource";
 
     /** A stored resource: a container, or a data resource with its content. */
     private static final class Res {
@@ -61,6 +72,11 @@ public final class MockLwsServer implements AutoCloseable {
         volatile byte[] data;
         volatile String contentType;
         volatile long version;
+        volatile long linksetVersion;
+
+        String linksetEtag() {
+            return "\"m" + linksetVersion + "\"";
+        }
 
         Res(boolean container, String parent, byte[] data, String contentType, long version) {
             this.container = container;
@@ -110,10 +126,28 @@ public final class MockLwsServer implements AutoCloseable {
     public volatile String requiredToken;
     /** The authorization server named in 401 challenges; without one, the challenge is a bare {@code Bearer}. */
     public volatile URI authorizationServer;
-    /** The realm named in 401 challenges; {@link #base()} when null. */
+    /** Challenge as the drafts up to 2026-10-05 did: {@code as_uri} and {@code realm}, not {@code resource_metadata}. */
+    public volatile boolean asUriChallenge;
+    /** The realm named in {@link #asUriChallenge} challenges; {@link #base()} when null. */
     public volatile URI realm;
+    /** The {@code resource_metadata} URL named in 401 challenges; the request's own when null. */
+    public volatile String resourceMetadataUrl;
+    /** The {@code resource} of all protected resource metadata; the requested URI when null. */
+    public volatile String metadataResource;
+    /** The {@code authorization_servers} of protected resource metadata (JSON); {@link #authorizationServer} when null. */
+    public volatile String metadataAuthorizationServers;
+    /** The storage linked from 401 responses: {@link #storageDescription()} when null, none when empty. */
+    public volatile String storageLinkOn401;
     /** A challenge sent before the LWS one in each 401, e.g. naming another authorization server. */
     public volatile String extraChallenge;
+    /** Clients may move data resources by patching their {@code up} link (see {@link #allowMoves}). */
+    public volatile boolean moveDataResources;
+    /** ... and containers. */
+    public volatile boolean moveContainers;
+    /** A moved resource keeps its URI; otherwise it is re-identified under its new parent. */
+    public volatile boolean preserveIdentifiers = true;
+    /** When positive, answer every linkset {@code PATCH} with this status and move nothing. */
+    public volatile int moveStatus;
     /** Send an {@code ETag} on POST/PUT responses (LWS requires one only on GET/HEAD). */
     public volatile boolean etagOnWrites = true;
     /** Send {@code Content-Length} on HEAD responses (HTTP lets a server omit it). */
@@ -270,20 +304,34 @@ public final class MockLwsServer implements AutoCloseable {
                 send(ex, failureStatus, null);
                 return;
             }
+            if (path.equals("/storage")) {
+                description(ex);
+                return;
+            }
+            if (path.startsWith(RESOURCE_METADATA + "/")) {
+                resourceMetadata(ex, path.substring(RESOURCE_METADATA.length()), query);
+                return;
+            }
             String token = requiredToken;
             if (token != null && !("Bearer " + token).equals(ex.getRequestHeaders().getFirst("Authorization"))) {
                 URI as = authorizationServer;
-                ex.getResponseHeaders().add("Link", "<" + storageDescription() + ">; rel=\"" + LWS + "storage\"");
+                String storage = storageLinkOn401 != null ? storageLinkOn401 : storageDescription().toString();
+                if (!storage.isEmpty()) {
+                    ex.getResponseHeaders().add("Link", "<" + storage + ">; rel=\"" + LWS + "storage\"");
+                }
+                String error = ex.getRequestHeaders().getFirst("Authorization") != null ? ", error=\"invalid_token\"" : "";
                 String challenge = as == null ? "Bearer"
-                        : "Bearer as_uri=\"" + as + "\", realm=\"" + (realm != null ? realm : base()) + "\""
-                        + (ex.getRequestHeaders().getFirst("Authorization") != null ? ", error=\"invalid_token\"" : "");
+                        : asUriChallenge ? "Bearer as_uri=\"" + as + "\", realm=\"" + (realm != null ? realm : base()) + "\"" + error
+                        : "Bearer resource_metadata=\"" + (resourceMetadataUrl != null ? resourceMetadataUrl
+                                : origin() + RESOURCE_METADATA + path + (query != null ? "?" + query : "")) + "\"" + error;
                 ex.getResponseHeaders().set("WWW-Authenticate",
                         extraChallenge != null ? extraChallenge + ", " + challenge : challenge);
                 send(ex, 401, null);
                 return;
             }
-            if (path.equals("/storage")) {
-                description(ex);
+            if (!resources.containsKey(path) && path.endsWith(".meta")
+                    && resources.containsKey(path.substring(0, path.length() - ".meta".length()))) {
+                linkset(ex, path.substring(0, path.length() - ".meta".length()), body);
                 return;
             }
             switch (ex.getRequestMethod()) {
@@ -298,12 +346,144 @@ public final class MockLwsServer implements AutoCloseable {
         }
     }
 
+    /** Let clients move data resources (and containers, if {@code containers}) by patching their {@code up} link. */
+    public void allowMoves(boolean containers, boolean preserve) {
+        moveDataResources = true;
+        moveContainers = containers;
+        preserveIdentifiers = preserve;
+    }
+
     private void description(HttpExchange ex) throws IOException {
         ex.getResponseHeaders().set("Content-Type", "application/lws+cid");
+        String capability = !moveDataResources ? ""
+                : ",\"capability\":[{\"type\":\"MoveResource\",\"appliesTo\":[\"DataResource\""
+                + (moveContainers ? ",\"Container\"" : "") + "],\"preservesIdentifier\":" + preserveIdentifiers + "}]";
         send(ex, 200, ("{\"@context\":[\"https://www.w3.org/ns/cid/v1\",\"https://www.w3.org/ns/lws/v1\"],"
-                + "\"id\":\"" + storageDescription() + "\",\"type\":\"Storage\","
+                + "\"id\":\"" + storageDescription() + "\",\"type\":\"Storage\"" + capability + ","
                 + "\"service\":[{\"type\":\"StorageRoot\",\"serviceEndpoint\":\""
                 + (descriptionRoot != null ? descriptionRoot : base()) + "\"}]}").getBytes(UTF_8));
+    }
+
+    /** Protected resource metadata (RFC 9728) for the resource at {@code path}. */
+    private void resourceMetadata(HttpExchange ex, String path, String query) throws IOException {
+        ex.getResponseHeaders().set("Content-Type", "application/json");
+        String resource = metadataResource != null ? metadataResource : origin() + path + (query != null ? "?" + query : "");
+        String servers = metadataAuthorizationServers != null ? metadataAuthorizationServers
+                : "[\"" + authorizationServer + "\"]";
+        send(ex, 200, ("{\"resource\":\"" + resource + "\",\"authorization_servers\":" + servers + "}").getBytes(UTF_8));
+    }
+
+    /** The linkset of the resource at {@code path}: read it, or patch its {@code up} link to move the resource. */
+    private synchronized void linkset(HttpExchange ex, String path, byte[] body) throws IOException {
+        Res r = resources.get(path);
+        switch (ex.getRequestMethod()) {
+            case "GET", "HEAD" -> {
+                ex.getResponseHeaders().set("Content-Type", "application/linkset+json");
+                ex.getResponseHeaders().set("ETag", r.linksetEtag());
+                ex.getResponseHeaders().set("Accept-Patch", "application/json-patch+json");
+                send(ex, 200, linksetDocument(path, r).getBytes(UTF_8));
+            }
+            case "PATCH" -> patchLinkset(ex, path, r, body);
+            default -> send(ex, 405, null);
+        }
+    }
+
+    private String linksetDocument(String path, Res r) {
+        StringBuilder sb = new StringBuilder("{\"linkset\":[{\"anchor\":\"").append(path).append('"');
+        if (r.parent != null) {
+            sb.append(",\"up\":[{\"href\":\"").append(r.parent).append("\"}]");
+        }
+        sb.append(",\"type\":[{\"href\":\"").append(LWS).append(r.container ? "Container" : "DataResource").append("\"}]")
+                .append(",\"linkset\":[{\"href\":\"").append(path).append(".meta\",\"type\":\"application/linkset+json\"}]");
+        return sb.append("}]}").toString();
+    }
+
+    /** Apply a JSON Patch that tests and replaces {@code /linkset/0/up/0/href}: a move (LWS core, Moving Resources). */
+    private void patchLinkset(HttpExchange ex, String path, Res r, byte[] body) throws IOException {
+        if (moveStatus > 0) {
+            send(ex, moveStatus, null);
+            return;
+        }
+        if (!moveDataResources) {
+            send(ex, 409, null);   // the up link is the server's
+            return;
+        }
+        String type = ex.getRequestHeaders().getFirst("Content-Type");
+        if (type == null || !type.startsWith("application/json-patch+json")) {
+            send(ex, 415, null);
+            return;
+        }
+        String ifMatch = ex.getRequestHeaders().getFirst("If-Match");
+        if (ifMatch == null) {
+            send(ex, 428, null);   // servers may require a conditional update of a linkset
+            return;
+        }
+        if (!ifMatch.equals(r.linksetEtag())) {
+            send(ex, 412, null);
+            return;
+        }
+        String destination = null;
+        try (JsonReader reader = Json.createReader(new ByteArrayInputStream(body))) {
+            for (JsonValue v : reader.readArray()) {
+                JsonObject op = v.asJsonObject();
+                String value = op.getString("value", null);
+                if (!"/linkset/0/up/0/href".equals(op.getString("path", null)) || r.parent == null) {
+                    send(ex, 422, null);
+                    return;
+                }
+                switch (op.getString("op", "")) {
+                    case "test" -> {
+                        if (!r.parent.equals(value) && !(origin() + r.parent).equals(value)) {
+                            send(ex, 409, null);
+                            return;
+                        }
+                    }
+                    case "replace" -> destination = value;
+                    default -> {
+                        send(ex, 422, null);
+                        return;
+                    }
+                }
+            }
+        } catch (RuntimeException malformed) {
+            send(ex, 400, null);
+            return;
+        }
+        String dest = destination == null ? null
+                : destination.startsWith(origin()) ? destination.substring(origin().length()) : destination;
+        Res target = dest == null ? null : resources.get(dest);
+        if (target == null || !target.container || (r.container && !moveContainers)
+                || (r.container && dest.startsWith(path))) {
+            send(ex, 409, null);   // not a container, containers stay, or into itself
+            return;
+        }
+        if (preserveIdentifiers) {
+            r.parent = dest;
+            r.linksetVersion++;
+            ex.getResponseHeaders().set("ETag", r.linksetEtag());
+            send(ex, 204, null);
+            return;
+        }
+        String moved = dest + encodeSegment(nameOf(path)) + (r.container ? "/" : "");
+        if (resources.containsKey(moved)) {
+            send(ex, 409, null);
+            return;
+        }
+        for (String key : List.copyOf(resources.keySet())) {   // re-identify it, and everything in it
+            if (key.equals(path) || (r.container && key.startsWith(path))) {
+                Res res = resources.remove(key);
+                if (res.parent != null && res.parent.startsWith(path)) {
+                    res.parent = moved + res.parent.substring(path.length());
+                }
+                resources.put(moved + key.substring(path.length()), res);
+            }
+        }
+        r.parent = dest;
+        r.linksetVersion++;
+        ex.getResponseHeaders().set("Content-Type", "application/linkset+json");
+        ex.getResponseHeaders().set("Content-Location", moved + ".meta");
+        ex.getResponseHeaders().set("ETag", r.linksetEtag());
+        send(ex, 200, linksetDocument(moved, r).getBytes(UTF_8));
     }
 
     private void get(HttpExchange ex, String path, String query) throws IOException {
@@ -619,8 +799,9 @@ public final class MockLwsServer implements AutoCloseable {
 
     /**
      * Standalone server for manual mounts, seeded with a couple of files:
-     * {@code MockLwsServer [port] [flat] [legacy]} ({@code flat}: URIs that do not mirror the
-     * hierarchy; {@code legacy}: earlier-draft behavior).
+     * {@code MockLwsServer [port] [flat] [legacy] [move]} ({@code flat}: URIs that do not mirror
+     * the hierarchy; {@code legacy}: earlier-draft behavior; {@code move}: clients may move
+     * resources and containers, keeping their URIs).
      */
     public static void main(String[] args) throws Exception {
         int port = args.length > 0 ? Integer.parseInt(args[0]) : 8765;
@@ -628,6 +809,9 @@ public final class MockLwsServer implements AutoCloseable {
         List<String> flags = List.of(args).subList(Math.min(1, args.length), args.length);
         s.flatIds = flags.contains("flat");
         s.legacy = flags.contains("legacy");
+        if (flags.contains("move")) {
+            s.allowMoves(true, true);
+        }
         s.verbose = true;
         s.putFile(ROOT + "hello.txt", "Hello from the mock LWS server\n");
         s.mkdir(ROOT + "docs/");

@@ -14,7 +14,7 @@ client**: it speaks only HTTP and the W3C Linked Web Storage protocol and vocabu
 (`https://www.w3.org/ns/lws#`), over `java.net.http`, and carries no Solid-specific code and no
 LDP (LWS defines its own containment model). It follows the
 [LWS 1.0 core protocol](https://w3c.github.io/lws-protocol/lws10-core/) as of w3c/lws-protocol
-`ef02548` (2026-10-05), and keeps working with servers that implement earlier drafts.
+`181ed0d` (2026-10-23), and keeps working with servers that implement earlier drafts.
 
 Access follows LWS authorization: the storage names an authorization server, where the client
 exchanges an authentication credential (an OpenID Connect ID token, a self-issued
@@ -62,13 +62,17 @@ model:
 | `mkdir`              | `POST` to the parent with `Link: <https://www.w3.org/ns/lws#Container>; rel="type"` and a `Slug` name hint |
 | `unlink`             | `DELETE` the resource |
 | `rmdir`              | `DELETE` the container (the server refuses a non-empty one) |
-| `rename` (file)      | `GET` the old resource, create or update the new name, `DELETE` the old |
-| `rename` (directory) | the same for every entry in the tree, then `DELETE` the original entry by entry |
+| `rename` into another directory, same name | if the storage can move resources (a `MoveResource` capability): `PATCH` the resource's linkset to change its `up` link, one atomic request that keeps its URI and metadata (a directory moves with everything in it) |
+| `rename` (file), otherwise | `GET` the old resource, create or update the new name, `DELETE` the old |
+| `rename` (directory), otherwise | the same for every entry in the tree, then `DELETE` the original entry by entry |
 | `truncate`           | resize the buffer; truncating to zero needs no download |
 
 If the URL you mount serves a **storage description** (`application/lws+cid`, or JSON typed
 `Storage`), the client mounts the `StorageRoot` it names instead. If that check fails, the URL is
-mounted as given, with a warning in the log.
+mounted as given, with a warning in the log. The mounted storage's description (linked from every
+response with `rel="https://www.w3.org/ns/lws#storage"`) is read when a rename first needs to know
+whether the storage can move resources between containers. LWS has no rename, so a new name is
+always a copy.
 
 Because HTTP has no random-access write, a resource opened for writing is buffered in full, in a
 temporary *spool file* rather than in memory: its current content is downloaded once on the first
@@ -199,27 +203,42 @@ java --enable-native-access=ALL-UNNAMED -cp "target/classes;$(Get-Content target
 ## Authentication
 
 **How LWS authorization works.** A storage does not accept your identity credential directly.
-1. A request without a token is answered `401` with one or more challenges,
-   `WWW-Authenticate: Bearer as_uri="<authorization server>", realm="<storage>"`. The client uses
-   the first whose realm contains the request and whose authorization server it accepts.
-2. The client reads the authorization server's metadata from `/.well-known/lws-configuration`,
-   whose `issuer` must be `as_uri`.
-3. It exchanges an **authentication credential** at that server's token endpoint
-   (RFC 8693 token exchange, with `resource` = the realm). The credential is the one your chosen
-   suite defines: an OpenID Connect **ID token**, a **self-issued JWT**
-   (controlled identifier, including a `did:key` subject), or a **SAML assertion**. If the
-   server's `subject_token_types_supported` leaves out that kind of credential, none is sent.
-4. It sends the resulting access token as `Authorization: Bearer` on every request in that realm,
-   and exchanges again shortly before it expires or when the storage rejects it. A token refused
-   within seconds of being issued means "not permitted", so it is not replaced. A token of
-   another type than `Bearer` is not used.
+1. A request without a token is answered `401` with a challenge,
+   `WWW-Authenticate: Bearer resource_metadata="<URL>"`, which points at the requested resource's
+   OAuth 2.0 protected resource metadata (RFC 9728), and with a `Link` to the storage the resource
+   is in (`rel="https://www.w3.org/ns/lws#storage"`).
+2. Before sending your credential anywhere, the client checks what the `401` said against the URL
+   it requested: the metadata URL must be on the same origin; the metadata's `resource` must be
+   that URL; and the storage's description (read once per storage) must name a `StorageRoot` on
+   the same origin. Otherwise a malicious server could obtain a token for another storage and
+   replay it. A challenge that fails a check is not acted on. If there are several, the first that
+   passes is used.
+3. Of the authorization servers the metadata lists, the client uses the first it accepts, and reads
+   that server's metadata from `/.well-known/lws-configuration`. Its `issuer` must match.
+4. It exchanges an **authentication credential** at that server's token endpoint
+   (RFC 8693 token exchange, with `resource` = the storage, which becomes the token's audience).
+   The credential is the one your chosen suite defines: an OpenID Connect **ID token**, a
+   **self-issued JWT** (controlled identifier, including a `did:key` subject), or a
+   **SAML assertion**. If the server's `subject_token_types_supported` leaves out that kind of
+   credential, none is sent.
+5. It sends the resulting access token as `Authorization: Bearer` on that origin, to URLs within
+   the storage or its root, and to any other URL whose `401` led to that storage. It exchanges
+   again shortly before the token expires or when the storage rejects it. A token refused within
+   seconds of being issued means "not permitted", so it is not replaced. A token of another type
+   than `Bearer` is not used.
 
 Authorization servers are only contacted over `https` (or `http` on a loopback address). To accept
-only one, set `-Dlws.authServer=<URI>`. A server following earlier drafts sends no `as_uri`
-challenge; it gets a credential directly, as before: the self-issued JWT or SAML assertion as a
-`Bearer` token or, in the OpenID modes, the provider's access token (`Bearer`, or `DPoP` with
-`-Dlws.dpop=true`). This is decided per server, and never happens for one that has sent an LWS
-challenge, so a server cannot downgrade the client into handing over the credential.
+only one, set `-Dlws.authServer=<URI>`. Metadata and storage descriptions are read without
+credentials and without following redirects.
+
+Servers following the drafts up to 2026-10-05 send `Bearer as_uri="<authorization server>",
+realm="<storage>"` instead. The client still follows that challenge: the request must lie within
+the realm, and the realm is then the token's `resource` and its only scope. A server that has sent
+a `resource_metadata` challenge is never followed through an `as_uri` one. Servers following still
+earlier drafts send neither; they get a credential directly, as before: the self-issued JWT or SAML
+assertion as a `Bearer` token or, in the OpenID modes, the provider's access token (`Bearer`, or
+`DPoP` with `-Dlws.dpop=true`). This is decided per server, and never happens for one that has sent
+an LWS challenge, so a server cannot downgrade the client into handing over the credential.
 
 The modes below are chosen by which `-Dlws.*` properties you set. All are standard
 OAuth 2.0 / OpenID Connect — **not** Solid-OIDC — implemented in the
@@ -404,6 +423,7 @@ cat /tmp/lws/notes.txt               # read     -> GET (Range)
 cp ./photo.jpg /tmp/lws/photo.jpg    # create+write -> POST to the container (name hint photo.jpg) on close
 mkdir /tmp/lws/projects              # mkdir    -> POST to the container (Link: type Container)
 mv /tmp/lws/a.txt /tmp/lws/b.txt     # rename (file) -> GET + POST/PUT + DELETE
+mv /tmp/lws/a.txt /tmp/lws/projects/ # move -> PATCH its linkset's up link (if the storage can), else copy
 mv /tmp/lws/projects /tmp/lws/old    # rename (directory) -> copy the tree, then delete it
 rm /tmp/lws/old.bin                  # unlink   -> DELETE
 rmdir /tmp/lws/projects              # rmdir    -> DELETE container (must be empty)
@@ -460,10 +480,10 @@ Fixed internal settings (in `LWSClient`, `LWSFileSystem`, `ReadAhead` and `LwsAu
 | Attribute cache TTL | 1.5 s | how long a `getattr` result is reused to absorb stat storms |
 | Listing TTL | 3 s / 2 s | how long a directory listing answers "no such file" (filesystem layer) / is reused for `stat` and name lookups (client) without asking the server |
 | Resolved paths | 100,000 | paths whose URIs are remembered; an entry is dropped on a `404`/`410` or a local change, not after a fixed time |
-| Access tokens | per realm | exchanged again 30 s before they expire (`expires_in`, else the JWT's `exp`, else 5 min) |
+| Access tokens | per storage | exchanged again 30 s before they expire (`expires_in`, else the JWT's `exp`, else 5 min) |
 | Read-ahead | 128 KiB → 4 MiB | per handle; doubles while reads stay sequential |
 | Deferred truncate | 2 s | how long a truncate-to-zero of a file nobody has open waits for the write that usually follows |
-| Directory rename | 1000 entries | larger trees are refused with `EXDEV` |
+| Directory rename | 1000 entries | larger trees that would have to be copied are refused with `EXDEV`; a move the server makes has no limit |
 | Redirects | `NORMAL` | followed automatically (except HTTPS→HTTP); `Authorization` is not sent to another origin |
 
 The URL is used exactly as given: LWS URIs are opaque, so a container's need not end in `/`. If
@@ -511,16 +531,29 @@ names it.
 - **Saves are uploaded per close.** A program that clears a file, closes it, then reopens it to
   write (PowerShell's `Set-Content` does this) causes two uploads; the server briefly holds an
   empty file in between. An `fsync` uploads at once.
-- **Directory rename copies the tree.** LWS has no move primitive, so renaming a directory copies
-  every entry to the new name and then deletes the original. It is not atomic, and it costs one
-  download and one upload per file. The original is then deleted entry by entry, never with one
+- **Moving into another directory is one request, where the storage allows it.** A storage whose
+  description has a `MoveResource` capability lets clients change a resource's `up` link. The
+  client then moves a file (or, if the capability's `appliesTo` includes `Container`, a directory
+  with everything in it) into another directory under the same name by patching that link in the
+  resource's linkset, conditional on the linkset's `ETag`. The server makes the move atomically,
+  and the resource keeps its content, its linkset metadata and, normally, its URI. A server that
+  gives the moved resource a new URI says so in its response, and the mount follows it. Open files
+  follow too. If the server refuses the move as unsupported (`405`, `409`, `415`, `422`, …), the
+  client copies instead, as below. A `403` is reported as `EACCES`, since a copy would need the
+  same permissions.
+- **Other renames copy.** LWS has no rename: a name is the last segment of a URI the server
+  assigns. So a new name, or a move the storage does not make, copies. A file is downloaded,
+  uploaded under the new name, and the original deleted. A directory has every entry copied to
+  the new name, and then the original is deleted. It is not atomic, it costs one download and
+  one upload per file, and linkset metadata (a title, a license) stays behind with the deleted
+  original. The original is then deleted entry by entry, never with one
   recursive `DELETE`: a listing shows only what you may access, so a recursive delete could remove
   members that were never copied (those make the container's `DELETE` fail instead). If copying
   fails part-way, the original is left intact, and the partial copy is left in place and
   reported. If deleting the original fails part-way, the copy is complete and the rest of the
   original stays where it was. Trees of more than 1000
-  entries are refused with `EXDEV`; `mv` then copies them itself, but Windows programs report an
-  error.
+  entries to copy are refused with `EXDEV`; `mv` then copies them itself, but Windows programs
+  report an error.
 - **Permissions and ownership are not modeled.** `chmod`/`chown` are accepted as no-ops; files
   report `0644` and directories `0755`, owned by the mounting user.
 - **No links, extended attributes or locks.** Symbolic and hard links, extended attributes and
@@ -546,10 +579,11 @@ names it.
   extensionless `text/markdown` file keeps its type.
 - **Listings stay on the storage's origin.** Listing members and pages are only used on the
   mount's origin; a listing that pages elsewhere fails with `EIO`, and members on other origins
-  are ignored. LWS access tokens are only sent within the realm they were issued for.
+  are ignored. LWS access tokens are only sent on the origin, and within the storage, they were
+  issued for.
 - **Metadata resources are not exposed.** Each resource's linkset (`rel="linkset"`, user-managed
   links such as a title or license) is not mapped onto the filesystem; changing a file's content
-  leaves it alone.
+  leaves it alone. The client only writes to a linkset to move a resource.
 
 ---
 
@@ -578,6 +612,7 @@ If a mount is left dangling after an abnormal exit:
 | Mount command exits immediately with `Can't find winfsp library` | WinFsp is not installed, or not where jnr-fuse looks. Install it, or point `-Djnrfuse.winfsp.path=` at its `winfsp-x64.dll`. On Linux or macOS, install libfuse 2 or macFUSE. |
 | `Input/output error` (`EIO`) on most operations | Server unreachable, TLS failure, a `5xx` other than `501`/`503`/`507`, a `409` (other than on a create or a directory delete), or a container representation the client cannot parse. Check the base URL and network; the reason is logged as a warning. |
 | `Permission denied` (`EACCES`) | Server returned `401`/`403`/`405`, or no token could be obtained (the log then says "Authentication failed" and why). Provide credentials — the browser login, a controlled identifier, SAML, or a pre-obtained `LWS_TOKEN`. If the log mentions the token exchange, check that the authorization server accepts your credential type and identifier (its `/.well-known/lws-configuration` lists `subject_token_types_supported` and `subject_identifier_types_supported`). A plain refusal (`401`/`403`), like a missing file or a non-empty directory, is only logged at `debug` level. |
+| The log says "Authentication failed" and "refusing to use it", "names no storage" or "is not on the origin of" | The server's `401` failed a discovery check: its protected resource metadata is on another origin or describes another URL, or the storage it links to has its root elsewhere. The client will not request a token from what it named. This is a server misconfiguration (or an attack); report it to the server's operator. |
 | The log says "client-credentials grant yields no ID token" | LWS authorization needs an authentication credential; use the browser login, a refresh token, or a controlled identifier. |
 | The log says the server "named the new resource … instead of …" | The server chose its own name for a new file or folder (LWS allows it); it is shown under that name. |
 | Everything is empty, `No such file or directory` (`ENOENT`), or listing fails with `EIO` | Base URL wrong, or it points at a file rather than a container. At startup the log may say it "Could not check whether … is a storage description"; listing a file usually logs "Malformed container representation". Point the URL at a container or a storage description. |
@@ -596,7 +631,7 @@ Errno mapping used by the client: `NOT_FOUND→ENOENT`, `FORBIDDEN→EACCES`, `E
 `NO_SPACE→ENOSPC`, `BUSY→EAGAIN`, `UNSUPPORTED→ENOSYS`, and `CONFLICT` (an HTTP `409`, e.g. a
 missing parent container) and everything else `→EIO`. A `409` to a create is reported as
 `EEXIST`, and to deleting a directory as `ENOTEMPTY`; a `410 Gone` answering a `DELETE` counts as
-deleted. Renames add their own: `EXDEV` (a directory of more than 1000 entries), `EISDIR` (a
+deleted. Renames add their own: `EXDEV` (a directory of more than 1000 entries to copy), `EISDIR` (a
 file onto a directory), `ENOTDIR` (a directory onto a file), `ENOTEMPTY` (a directory onto a
 non-empty one) and `EINVAL` (a directory into its own subtree).
 
@@ -611,9 +646,10 @@ self-issued did:key / controlled-identifier JWTs, and holds their keys.
 | Class | Responsibility |
 |-------|----------------|
 | `LWSFileSystem` | `FuseStubFS` subclass; maps FUSE callbacks to `LWSClient` calls, manages handles, write buffers, the attribute and listing caches, directory rename and the unmount flush, builds the `AuthProvider` from config, and provides `main`. |
-| `LWSClient` | The LWS protocol client over `java.net.http`: navigation by containment (path → URI through listings, cached), `POST` create (with a `Slug` name hint), `PUT` update, `DELETE` (also `Depth: infinity`, for library use), `Range` reads, streamed downloads, storage discovery, conditional uploads, bounded retries, and authentication via an `AuthProvider` (401 → new credentials → retry). Thread-safe and FUSE-agnostic. |
-| `ContainerListing` | Parses one listing page: `application/lws+json` as plain JSON, or Turtle from earlier-draft servers (Jena). |
-| `Links` | Parses `Link` headers (RFC 8288); the client follows `next` pages and reads `type`. |
+| `LWSClient` | The LWS protocol client over `java.net.http`: navigation by containment (path → URI through listings, cached), `POST` create (with a `Slug` name hint), `PUT` update, `DELETE` (also `Depth: infinity`, for library use), moves (a JSON Patch of the linkset's `up` link), `Range` reads, streamed downloads, storage discovery, conditional uploads, bounded retries, and authentication via an `AuthProvider` (401 → new credentials → retry). Thread-safe and FUSE-agnostic. |
+| `ContainerListing` | Parses one listing page: `application/lws+json` as plain JSON, or Turtle (the LWS profile, or earlier-draft servers) with Jena. |
+| `StorageDescription` | Parses a storage description: its `StorageRoot` and its `MoveResource` capability. |
+| `Links` | Parses `Link` headers (RFC 8288); the client follows `next` pages, reads `type`, and follows `linkset` and the storage link. |
 | `OpenFile` | A per-path, reference-counted write buffer spooled to a temporary file: lazy load, in-place edit/truncate, and a single conditional upload of a snapshot on flush (`PUT`, or `POST` for a new file). |
 | `ReadAhead` | Per-handle read-ahead block with a window that grows on sequential reads. |
 | `ResourceInfo` | Immutable stat record (`directory`, `size`, `mtimeSeconds`, `contentType`). |
@@ -624,7 +660,7 @@ The `com.ebremer.lws.fuse.auth` sub-package (standard OAuth 2.0 / OIDC, no Solid
 | Class | Responsibility |
 |-------|----------------|
 | `AuthProvider` | The seam: decorates each request with credentials and sees every response (and each `401`); `anonymous()` and `bearer(token)` factories. |
-| `LwsAuthProvider` | LWS authorization: reads the `401` challenge (`as_uri`, `realm`), the authorization server's `lws-configuration`, exchanges a credential for an access token (RFC 8693), keeps one per realm; presents credentials directly to earlier-draft servers. |
+| `LwsAuthProvider` | LWS authorization: follows the `401` challenge (`resource_metadata`, RFC 9728) and checks it against the request, reads the authorization server's `lws-configuration`, exchanges a credential for an access token (RFC 8693), keeps one per storage; follows the earlier `as_uri`/`realm` challenge, and presents credentials directly to still earlier servers. |
 | `CredentialSource` | An authentication suite's credential (ID token, self-issued JWT, SAML assertion) with its RFC 8693 token type. |
 | `Challenges` | Parses `WWW-Authenticate` challenges. |
 | `AuthException` | No credential could be obtained; the client reports it as `EACCES`. |
@@ -690,12 +726,15 @@ records everything reachable.
 
 The LWS [core protocol](https://w3c.github.io/lws-protocol/lws10-core/),
 [vocabulary](https://w3c.github.io/lws-protocol/lws10-vocab/) and authentication suites are W3C
-drafts that still change. This client follows w3c/lws-protocol `ef02548` (2026-10-05):
+drafts that still change. This client follows w3c/lws-protocol `181ed0d` (2026-10-23):
 - Containers are listed as `application/lws+json`: `id`, `type`, `totalItems`, and `items` whose
   members carry `id`, `type`, `format`, `size` and `modified`. The client follows
   `Link: rel="next"` from page to page. The JSON-LD context (`https://www.w3.org/ns/lws/v1`) is
   not published yet, and the specification advises against fetching contexts at runtime, so the
-  listing is read as plain JSON with those property names.
+  listing is read as plain JSON with those property names. Only `application/lws+json` is sure
+  to have that shape, and servers must honor it, so the client asks for it first. Other RDF media
+  types may carry the LWS profile (`profile="https://www.w3.org/ns/lws/v1"`); Turtle is parsed
+  as RDF either way.
 - Resources are created with `POST` and a server-assigned URI, updated with `PUT`, and deleted
   with `DELETE`. The specification names no way to suggest a name; the client sends a `Slug`
   header, which servers may ignore. URIs are not assumed to mirror the hierarchy, and URIs the
@@ -703,17 +742,22 @@ drafts that still change. This client follows w3c/lws-protocol `ef02548` (2026-1
   fallback (a forbidden listing, a `POST` reply without `Location`, earlier-draft `PUT` creation).
 - `ETag`s are only required on `GET` and `HEAD` responses, so the client reads one with `HEAD`
   after a write whose response has none, and keeps its saves conditional.
-- Access tokens come from the LWS authorization flow (challenge → `lws-configuration` → token
-  exchange). The OpenID, controlled-identifier and SAML suites supply the credentials. Where the
-  specification spells something two ways, both are accepted: `id_token` and `id-token` token
-  types, and `"https"` and `"https:"` identifier types.
-- Not used by a filesystem: linkset metadata resources, `PATCH` (whose baseline format is now JSON
-  Patch), notifications, the index services, and access requests and grants. Renaming a file
-  copies only its content, so user-managed metadata in its linkset does not follow it.
+- Access tokens come from the LWS authorization flow: the `401`'s `resource_metadata` and storage
+  link, checked against the request (the specification's "Discovery Validation by a Client"),
+  then `lws-configuration`, then a token exchange for the storage. The OpenID,
+  controlled-identifier and SAML suites supply the credentials. Where drafts have spelled
+  something two ways, both are accepted: `id_token` (now also in the specification's example) and
+  `id-token` token types, and `"https"` and `"https:"` identifier types. A protected resource
+  metadata document may require DPoP-bound access tokens; this client only obtains `Bearer`
+  ones, and logs a warning.
+- A storage may let clients move resources between containers by changing their `up` link
+  (a `MoveResource` capability); the client then moves with a JSON Patch of the linkset. Other
+  linkset changes, notifications, the index services, and access requests and grants are not
+  used by a filesystem.
 
-Earlier drafts used `lws:contains`, in-body `lws:ContainerPage` paging, `PUT` creation and direct
-credential presentation; the client still understands those (see
-[How it works](#how-it-works)). The vocabulary constants live in the project-local
-`com.ebremer.ns.LWS`.
+Earlier drafts used `lws:contains`, in-body `lws:ContainerPage` paging, `PUT` creation, the
+`as_uri`/`realm` challenge and direct credential presentation; the client still understands
+those (see [How it works](#how-it-works) and [Authentication](#authentication)). The vocabulary
+constants live in the project-local `com.ebremer.ns.LWS`.
 
 `LWSClient` (storage) and `LwsAuthProvider` (authorization) are where to adjust as the specification firms up.

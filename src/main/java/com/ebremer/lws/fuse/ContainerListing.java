@@ -35,8 +35,11 @@ import org.apache.jena.vocabulary.RDF;
 /**
  * Parses one page of a container listing.
  *
- * <p>The LWS container representation (media type {@code application/lws+json}, equivalently
- * {@code application/ld+json} or {@code application/json}) is a fixed JSON-LD shape:
+ * <p>The LWS container representation (media type {@code application/lws+json}) is a fixed JSON-LD
+ * shape. Only that media type is sure to have it; earlier drafts made {@code application/ld+json}
+ * and {@code application/json} the same document, so they are read the same way. Other RDF media
+ * types now carry the LWS profile ({@code profile="https://www.w3.org/ns/lws/v1"}), RDF that is
+ * isomorphic to it.
  * <pre>
  * { "@context": "https://www.w3.org/ns/lws/v1", "id": "…", "type": "Container", "totalItems": 2,
  *   "items": [ { "id": "…", "type": "DataResource", "format": "text/plain", "size": 47,
@@ -47,7 +50,7 @@ import org.apache.jena.vocabulary.RDF;
  * string or an array, in compact ({@code Container}), prefixed ({@code lws:Container}) or full
  * IRI form; {@code id}s are resolved against the page URI.
  *
- * <p>Servers following earlier drafts send Turtle (or other RDF) instead; that is parsed with Jena,
+ * <p>Turtle (or other RDF), in the LWS profile or from servers following earlier drafts, is parsed with Jena,
  * accepting {@code lws:items} or the older {@code lws:contains}, member metadata as
  * {@code schema:size}/{@code dcterms:modified}/{@code dcterms:format} (or the older
  * {@code lws:sizeInBytes}/{@code lws:mediaType}), and in-body {@code lws:first}/{@code lws:next}

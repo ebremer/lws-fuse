@@ -449,6 +449,97 @@ class LWSFileSystemTest {
         assertEquals(0, server.count("PUT") + server.count("POST"));
     }
 
+    // ------------------------------------------------------------------ moving on the server (LWS core, Moving Resources)
+
+    @Test
+    void aFileRenamedIntoAnotherDirectoryIsMovedOnTheServer() {
+        server.allowMoves(true, true);
+        server.putFile("/alice/a/x.txt", "x");
+        server.mkdir("/alice/b/");
+        FuseFileInfo h = handle();
+        fs.open("/a/x.txt", h);
+        write("/a/x.txt", h, "X", 0);
+
+        assertEquals(0, fs.rename("/a/x.txt", "/b/x.txt"));
+        assertEquals(1, server.count("PATCH"));
+        assertEquals(0, server.count("POST") + server.count("DELETE"), "not copied and deleted");
+        assertEquals("/alice/a/x.txt", server.memberNamed("/alice/b/", "x.txt"), "the same resource, same URI");
+        assertEquals("X", server.content("/alice/a/x.txt"), "pending edits were saved first");
+        assertTrue(fs.listDirectory("/a").isEmpty());
+        assertEquals(List.of("x.txt"), fs.listDirectory("/b"));
+
+        write("/b/x.txt", h, "XY", 0);
+        assertEquals(0, fs.release("/b/x.txt", h));
+        assertEquals("XY", server.content("/alice/a/x.txt"), "the open file followed it, and saved conditionally");
+        assertTrue(recoveryCopiesQuietly().isEmpty(), "no conflict");
+    }
+
+    @Test
+    void aDirectoryRenamedIntoAnotherOneIsMovedWholeOnTheServer() {
+        server.allowMoves(true, true);
+        server.mkdir("/alice/huge/");
+        for (int i = 0; i <= LWSFileSystem.MAX_DIRECTORY_RENAME_ENTRIES; i++) {   // too many to copy
+            server.putFile("/alice/huge/f" + i, "x");
+        }
+        server.putFile("/alice/huge/sub/b.txt", "b");
+        server.mkdir("/alice/e/");
+        FuseFileInfo h = handle();
+        fs.open("/huge/sub/b.txt", h);
+        write("/huge/sub/b.txt", h, "B", 0);
+
+        assertEquals(0, fs.rename("/huge", "/e/huge"));
+        assertEquals(1, server.count("PATCH"));
+        assertEquals(0, server.count("POST") + server.count("DELETE"));
+        assertEquals("B", read("/e/huge/sub/b.txt", null));
+
+        write("/e/huge/sub/b.txt", h, "BB", 0);
+        assertEquals(0, fs.release("/e/huge/sub/b.txt", h));
+        assertEquals("BB", server.content("/alice/huge/sub/b.txt"), "the open file followed its directory");
+    }
+
+    @Test
+    void aMoveThatGivesTheFileANewUriIsFollowed() {
+        server.allowMoves(true, false);
+        server.putFile("/alice/a/x.txt", "x");
+        server.mkdir("/alice/b/");
+        FuseFileInfo h = handle();
+        fs.open("/a/x.txt", h);
+
+        assertEquals(0, fs.rename("/a/x.txt", "/b/x.txt"));
+        assertEquals("x", server.content("/alice/b/x.txt"));
+        write("/b/x.txt", h, "y", 0);
+        assertEquals(0, fs.release("/b/x.txt", h));
+        assertEquals("y", server.content("/alice/b/x.txt"));
+        assertFalse(server.exists("/alice/a/x.txt"));
+    }
+
+    @Test
+    void renamesTheStorageCannotMoveAreCopied() {
+        server.allowMoves(false, true);   // data resources only
+        server.putFile("/alice/a/x.txt", "x");
+        server.putFile("/alice/d/y.txt", "y");
+        server.mkdir("/alice/b/");
+
+        assertEquals(0, fs.rename("/a/x.txt", "/a/z.txt"), "a new name");
+        assertEquals("x", server.content("/alice/a/z.txt"));
+        assertEquals(0, fs.rename("/d", "/b/d"), "a directory");
+        assertEquals("y", server.content("/alice/b/d/y.txt"));
+        assertEquals(0, server.count("PATCH"));
+    }
+
+    @Test
+    void aMoveTheServerRefusesIsCopiedInstead() {
+        server.allowMoves(true, true);
+        server.moveStatus = 409;
+        server.putFile("/alice/a/x.txt", "x");
+        server.mkdir("/alice/b/");
+
+        assertEquals(0, fs.rename("/a/x.txt", "/b/x.txt"));
+        assertEquals(1, server.count("PATCH"));
+        assertEquals("x", server.content("/alice/b/x.txt"));
+        assertFalse(server.exists("/alice/a/x.txt"));
+    }
+
     // ------------------------------------------------------------------ servers of different kinds
 
     @Test
@@ -542,6 +633,14 @@ class LWSFileSystemTest {
             b[i] = (byte) (i * 131 + (i >> 9));
         }
         return b;
+    }
+
+    private List<Path> recoveryCopiesQuietly() {
+        try {
+            return recoveryCopies();
+        } catch (IOException e) {
+            throw new java.io.UncheckedIOException(e);
+        }
     }
 
     private List<Path> recoveryCopies() throws IOException {

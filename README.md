@@ -14,7 +14,7 @@ framework**.
 
 Mount an LWS storage (or any container in it) as a drive letter (Windows) or directory
 (Linux/macOS) and use it like any folder. The client follows the
-[LWS 1.0 core protocol](https://w3c.github.io/lws-protocol/lws10-core/) as of 2026-10-05 and keeps
+[LWS 1.0 core protocol](https://w3c.github.io/lws-protocol/lws10-core/) as of 2026-10-23 and keeps
 working with servers that implement earlier drafts. Filesystem operations map onto LWS requests:
 
 | Filesystem | LWS |
@@ -27,7 +27,8 @@ working with servers that implement earlier drafts. Filesystem operations map on
 | create / `mkdir` | `POST` to the parent container (with a `Slug` name hint; the server assigns the URI) |
 | write | buffer, then `PUT` on close (conditional on the `ETag`) |
 | `rm` / `rmdir` | `DELETE` |
-| `mv` | copy to the new name, then `DELETE` the old (LWS has no move) |
+| `mv` into another folder | `PATCH` the resource's linkset to change its `up` link, where the storage allows moves (one atomic request; URI and metadata kept) |
+| other `mv` | copy to the new name, then `DELETE` the old (LWS has no rename) |
 
 Access follows **LWS authorization**: the storage names an authorization server, where the client
 exchanges an authentication credential (an OpenID Connect ID token from a **browser login**, a
@@ -61,14 +62,19 @@ if missing.
 ## Authentication
 
 **How LWS authorization works.**
-1. A request without a token gets `401` with `WWW-Authenticate: Bearer as_uri="…", realm="…"`.
-2. The client reads that authorization server's `/.well-known/lws-configuration`.
-3. It exchanges its authentication credential there for an access token (RFC 8693 token exchange,
-   `resource` = the realm).
-4. It sends the token as `Authorization: Bearer` within the realm, renewing it before it expires.
+1. A request without a token gets `401` with `WWW-Authenticate: Bearer resource_metadata="…"`
+   (OAuth 2.0 protected resource metadata, RFC 9728) and a `Link` to the storage.
+2. The client checks the metadata and the storage's description against the URL it requested
+   (same origin, same resource), so a server cannot have it fetch a token for another storage.
+3. It reads the named authorization server's `/.well-known/lws-configuration`.
+4. It exchanges its authentication credential there for an access token (RFC 8693 token exchange,
+   `resource` = the storage).
+5. It sends the token as `Authorization: Bearer` within the storage, renewing it before it expires.
 
-Servers that implement earlier drafts (no `as_uri` challenge) receive a credential directly
-instead: the self-issued JWT or SAML assertion, or the OpenID provider's access token.
+Servers that implement the drafts up to 2026-10-05 (a `Bearer as_uri="…", realm="…"` challenge)
+are still followed. Servers that implement still earlier drafts (neither challenge) receive a
+credential directly instead: the self-issued JWT or SAML assertion, or the OpenID provider's
+access token.
 
 Pick a credential via `-Dlws.*` properties — all standard OAuth 2.0 / OpenID Connect or W3C
 controlled identifiers, with no Solid-specific code:

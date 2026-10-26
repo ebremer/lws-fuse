@@ -593,11 +593,14 @@ The client was brought up to date with the LWS 1.0 drafts at w3c/lws-protocol `9
   `OpenIdProvider`, `capability` and `storage`; terms dropped from the vocabulary are kept,
   labelled as earlier-draft.
 - [ ] **C-10 Not verified against a real server.** No public LWS 1.0 server or authorization server
-  was available; every check above is against the mocks. The official test suite
+  was available; every check above is against the mocks. *(Since C-27/C-28, the new flows were
+  also checked live against `../lws-server`, an implementation by the same author, so not an
+  independent one.)* The official test suite
   (`lws-contrib/lws-test-suite`) tests servers, not clients. Two places where it disagrees with
   the spec text:
   - Its token-type fixture uses `id-token`, where RFC 8693 and the OpenID suite use `id_token`.
     The client sends `id_token`, and since C-21 accepts `id-token` in metadata as the same type.
+    *(Since `0e7ad18`, 2026-10-15, the core's metadata example says `id_token` too.)*
   - Its listing fixture uses `contentType`, where the spec uses `format`. The client accepts both.
 - [ ] **C-11 Not implemented (not needed by a filesystem):** linkset metadata resources
   (`rel="linkset"`, `PATCH`, `Prefer: set-linkset`), `304` revalidation, notifications, the index
@@ -606,6 +609,7 @@ The client was brought up to date with the LWS 1.0 drafts at w3c/lws-protocol `9
     JSON Patch (RFC 6902, `application/json-patch+json`), advertised in `Accept-Patch`, for
     resources and linksets alike. JSON Merge Patch (`application/merge-patch+json`) is only an
     optional alternative. Any `PATCH` support should send JSON Patch.
+  - *Since C-28:* linksets are read, and patched with JSON Patch, to move resources.
 - [ ] **C-12 Servers that ignore `Slug`.** They make the mount show generated names, since names
   come from URIs and the container representation has no title. Nothing to do on the client unless
   the spec adds a name property.
@@ -665,13 +669,97 @@ ten of the fixes below fails at least one of them.
   `-Dlws.authServer` pins one server. Options: ask the provider for an ID token whose `aud`
   includes the server, refuse credentials whose `aud` does not, or pin the first server per
   storage.
-- [ ] **C-24 Renames lose linkset metadata.** Copy-then-delete moves only content; user-managed
+- [ ] **C-24 Renames lose linkset metadata.** *Partly fixed by C-28:* a move into another directory
+  under the same name, on a storage that allows moves, keeps the resource and its linkset. A new
+  name, or a storage without the capability, still copies. Copy-then-delete moves only content; user-managed
   links (title, license, …) stay with the deleted original. Could read the linkset and send it as
   `Link` headers on the creating `POST`. The old file's `DELETE` is also not conditional.
 - [ ] **C-25 Name collisions.** Two members whose URIs end in the same segment show as one (the
   first wins), and a URI with an empty last segment is not shown. Could disambiguate.
 - [ ] **C-26 Weak `ETag`s.** With only weak validators, saves are unconditional; `If-Unmodified-Since`
   on the `Last-Modified` would still catch most conflicts. Range reads could also use `If-Range`.
+
+### Update to w3c/lws-protocol `181ed0d` (2026-10-23)
+
+Spec changes after `ef02548` that concern the client:
+- RFC 9728 authorization server discovery (#256, `9420b5d`);
+- moving resources between containers (#237, `9a08ff6`);
+- the container shape required only of `application/lws+json` (#253, `ecce8a7`);
+- the 404 rule for creating in a missing container (#263, `181ed0d`);
+- vocabulary additions (#274, `ab3e8e8`).
+
+The rest is editorial (#264, #265, #268–#273, #275) or implementation reports (#257).
+- *Verified:* 211 tests pass, with 24 new ones.
+- *Mutation check:* breaking each of 21 new behaviors fails at least one test.
+- *Live:* against `../lws-server` (`2bee2c6`, the 2026-10-19 drafts; #263 later only rewords the
+  404 rule), with a did:key credential and no direct-credential fallback.
+  - `LWSClient` checks: discovery, token exchange, and file and container moves on a server that
+    re-identifies moved resources (`preservesIdentifier: false`).
+  - A WinFsp mount: `Move-Item` of a file and of a folder between folders, `Rename-Item`, and
+    cleanup. The request log shows a move as `HEAD`, `GET` of the linkset, and `PATCH` of the
+    linkset, with no copy.
+
+- [x] **C-27 Authorization server discovery by protected resource metadata.** A `401` now carries
+  `Bearer resource_metadata="…"` (RFC 9728) and a `Link` to the storage, in place of `as_uri` and
+  `realm`. `LwsAuthProvider`:
+  - checks, before any credential is sent, what the spec's "Discovery Validation by a Client"
+    requires:
+    - the metadata URL is on the requested origin;
+    - the metadata's `resource` is the requested URI (scheme and host case-insensitive, default
+      port and empty path normalized);
+    - the `StorageRoot` of the linked storage's description is on the requested origin.
+
+    A `401` without a storage link, or metadata without `authorization_servers` (REQUIRED by LWS),
+    is not acted on. Several challenges: the first that passes is used.
+  - uses the first acceptable server in `authorization_servers` (`https` or loopback, and
+    `-Dlws.authServer` if set);
+  - exchanges with `resource` = the storage, which is the token's audience. One token is kept per
+    storage, and sent on the requested origin within the storage's URI or its root, and to URIs
+    whose `401` led to it (URIs are opaque, so the root need not contain them; up to 4096 are
+    remembered).
+  - reads storage descriptions once per storage; metadata and descriptions without credentials or
+    redirects.
+  - The `as_uri`/`realm` challenge (drafts up to 2026-10-05) is still followed when no challenge
+    has `resource_metadata`, but never for an origin that has sent one (no downgrade). The direct
+    fallback for still earlier servers is unchanged.
+  - `StorageDescription` (new, shared with `LWSClient`) parses descriptions.
+- [x] **C-28 Moves between containers.** A storage that describes a `MoveResource` capability lets
+  clients change a resource's `up` link. `LWSClient.canMove`/`move`:
+  - reads the mounted storage's description (through the root's `rel=lws#storage` link) once, and
+    honors `appliesTo` (data resources only when absent) and `preservesIdentifier`;
+  - finds the resource's linkset (`rel="linkset"`), the `up` target in the link context anchored
+    at the resource, and sends a JSON Patch: `test` of the value read, then `replace` with the
+    destination, with `If-Match` on the linkset's `ETag`. A `412` re-reads it once (and
+    recognizes a retried `PATCH` that did apply).
+  - follows a server that re-identifies the resource: a `200` with the updated linkset whose
+    anchor is the new URI.
+  - treats `400`/`405`/`409`/`415`/`422`/`428`/`501` as "not moved", and the caller copies.
+    `403` → `EACCES` (a copy would need the same rights).
+
+  `LWSFileSystem.rename` moves when the parent changes, the name stays, the target is free, and
+  the capability applies. Open files follow, with the moved file's `ETag`. A directory move is not
+  subject to the 1000-entry copy limit. Everything else still copies (LWS has no rename).
+- [x] **C-29 Only `application/lws+json` must have the container shape** (#253). The media type
+  equivalence with `application/ld+json`/`application/json` is gone, and other RDF media types
+  carry the LWS profile instead. The client already asks for `application/lws+json` first, which
+  servers must honor. The other `Accept` entries only serve earlier drafts. Docs and javadoc
+  updated; no request change.
+- [x] **C-30 Smaller changes.**
+  - Creating in a missing container is the "Target Not Found" outcome, `404` (#263); the client
+    already reports `ENOENT`.
+  - The metadata example now says `id_token` (C-21 still accepts `id-token`).
+  - Vocabulary: `MoveResource`, `appliesTo` and `preservesIdentifier` in `com.ebremer.ns.LWS`.
+  - `Links` is public, for the auth package.
+- [ ] **C-31 DPoP-bound access tokens.** Protected resource metadata may set
+  `dpop_bound_access_tokens_required` (Security Considerations: sender-constrained tokens). The
+  client only obtains `Bearer` tokens by token exchange, and logs a warning for such a storage.
+  Could send a DPoP proof to the token endpoint and with each request (the `DPoP` class exists).
+- [ ] **C-32 Limits of moving.**
+  - A rename to a new name still copies, even into another directory: a move keeps the name.
+  - A move onto an existing target copies too, so the target is replaced in place.
+  - After a directory move, each open file inside costs a `HEAD` for its `ETag`.
+  - Moves to another storage are never attempted (the destination is always in the mount).
+  - The only server verified is `../lws-server`, whose author wrote this client too (C-10).
 
 ## P3 — Docs and small cleanups
 

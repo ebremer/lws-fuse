@@ -1,0 +1,130 @@
+package com.ebremer.lws.fuse;
+
+import com.ebremer.ns.LWS;
+import jakarta.json.Json;
+import jakarta.json.JsonArray;
+import jakarta.json.JsonObject;
+import jakarta.json.JsonReader;
+import jakarta.json.JsonString;
+import jakarta.json.JsonValue;
+import java.io.ByteArrayInputStream;
+import java.net.URI;
+import java.util.List;
+
+/**
+ * An LWS storage description (LWS core, Storage Description Resource): a controlled identifier
+ * document typed {@code Storage}, naming the storage's root container ({@code StorageRoot}
+ * service) and the capabilities the storage has. Like a container listing, it is read as plain
+ * JSON with the LWS property names; the JSON-LD context is not fetched.
+ *
+ * @param id           the storage's URI ({@code id}; the URL the description was read from if absent)
+ * @param storageRoot  the {@code serviceEndpoint} of its {@code StorageRoot} service, exactly as given
+ * @param move         its {@code MoveResource} capability, or {@code null} if it has none
+ * @author Erich Bremer
+ */
+public record StorageDescription(URI id, URI storageRoot, MoveCapability move) {
+
+    /** The {@code Accept} of a request for a URL that may be a storage description (or a container). */
+    public static final String ACCEPT =
+            "application/lws+cid, application/lws+json;q=0.9, application/ld+json;q=0.8, application/json;q=0.7";
+
+    /**
+     * A {@code MoveResource} capability: clients may change the {@code up} link of a resource, and
+     * so move it between containers (LWS core, Moving Resources). Clients must not assume so
+     * without it.
+     *
+     * @param dataResources        data resources may be moved (the default when {@code appliesTo} is absent)
+     * @param containers           containers may be moved, with everything in them
+     * @param preservesIdentifier  whether a moved resource keeps its URI; {@code null} if not stated,
+     *                             in which case only the response to the move tells
+     */
+    public record MoveCapability(boolean dataResources, boolean containers, Boolean preservesIdentifier) {
+
+        public boolean appliesTo(boolean container) {
+            return container ? containers : dataResources;
+        }
+    }
+
+    /**
+     * Read a storage description served at {@code url}.
+     *
+     * @return {@code null} if the document is not one (not a JSON object typed {@code Storage})
+     * @throws LWSException {@link LWSException.Kind#INVALID} if it is typed {@code Storage} but
+     *                      names no usable {@code StorageRoot}
+     */
+    public static StorageDescription parse(byte[] body, URI url) {
+        JsonObject doc;
+        try (JsonReader reader = Json.createReader(new ByteArrayInputStream(body))) {
+            JsonValue v = reader.readValue();
+            if (v.getValueType() != JsonValue.ValueType.OBJECT) {
+                return null;
+            }
+            doc = v.asJsonObject();
+        } catch (RuntimeException notJson) {
+            return null;
+        }
+        if (!hasType(doc.get("type"), "Storage")) {
+            return null;
+        }
+        URI id = url;
+        if (doc.get("id") instanceof JsonString s) {
+            try {
+                id = url.resolve(s.getString());
+            } catch (IllegalArgumentException malformed) {
+                // keep the URL it was read from
+            }
+        }
+        URI root = null;
+        for (JsonValue s : setOf(doc.get("service"))) {
+            if (s instanceof JsonObject svc && hasType(svc.get("type"), "StorageRoot")
+                    && svc.get("serviceEndpoint") instanceof JsonString ep) {
+                try {
+                    root = url.resolve(ep.getString());
+                } catch (IllegalArgumentException e) {
+                    throw new LWSException(LWSException.Kind.INVALID, "Storage description " + url
+                            + " names an invalid storage root: " + ep.getString(), e);
+                }
+                break;
+            }
+        }
+        if (root == null) {
+            throw new LWSException(LWSException.Kind.INVALID, "Storage description " + url + " has no StorageRoot service");
+        }
+        return new StorageDescription(id, root, moveCapability(doc.get("capability")));
+    }
+
+    private static MoveCapability moveCapability(JsonValue capabilities) {
+        for (JsonValue c : setOf(capabilities)) {
+            if (!(c instanceof JsonObject cap) || !hasType(cap.get("type"), "MoveResource")) {
+                continue;
+            }
+            JsonValue appliesTo = cap.get("appliesTo");
+            boolean data = appliesTo == null || hasType(appliesTo, "DataResource") || hasType(appliesTo, "StorageResource");
+            boolean containers = appliesTo != null && (hasType(appliesTo, "Container") || hasType(appliesTo, "StorageResource"));
+            JsonValue preserves = cap.get("preservesIdentifier");
+            Boolean preservesIdentifier = preserves == JsonValue.TRUE ? Boolean.TRUE
+                    : preserves == JsonValue.FALSE ? Boolean.FALSE : null;
+            return new MoveCapability(data, containers, preservesIdentifier);
+        }
+        return null;
+    }
+
+    /** A set-valued property: an array, or a single value standing for a set of one. */
+    private static List<JsonValue> setOf(JsonValue v) {
+        return v instanceof JsonArray arr ? arr : v == null || v == JsonValue.NULL ? List.of() : List.of(v);
+    }
+
+    /** Whether a {@code type}-like value (a string or a set of them) names {@code wanted}, compact, prefixed or as an IRI. */
+    static boolean hasType(JsonValue type, String wanted) {
+        for (JsonValue v : setOf(type)) {
+            if (v instanceof JsonString s && matchesType(s.getString(), wanted)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static boolean matchesType(String t, String wanted) {
+        return t.equals(wanted) || t.equals("lws:" + wanted) || t.equals(LWS.NS + wanted);
+    }
+}
