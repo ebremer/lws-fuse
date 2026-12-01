@@ -22,8 +22,8 @@ any folder.
   [WinFsp](https://winfsp.dev/) on Windows, libfuse 2 on Linux, or
   [macFUSE](https://osxfuse.github.io/) on macOS.
 - **Current LWS, older servers too.** Follows the
-  [LWS 1.0 core protocol](https://w3c.github.io/lws-protocol/lws10-core/) as of 2026-10-23:
-  `application/lws+json` listings, `POST` creation, navigation by containment, storage
+  [LWS 1.0 core protocol](https://w3c.github.io/lws-protocol/lws10-core/) as of 2026-11-30:
+  listings in JSON-LD in the LWS profile, `POST` creation, navigation by containment, storage
   discovery, moves between folders by the `up` link where the storage allows them, and
   authorization server discovery through protected resource metadata (RFC 9728). Servers that
   implement earlier drafts keep working.

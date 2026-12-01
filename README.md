@@ -14,14 +14,14 @@ framework**.
 
 Mount an LWS storage (or any container in it) as a drive letter (Windows) or directory
 (Linux/macOS) and use it like any folder. The client follows the
-[LWS 1.0 core protocol](https://w3c.github.io/lws-protocol/lws10-core/) as of 2026-10-23 and keeps
+[LWS 1.0 core protocol](https://w3c.github.io/lws-protocol/lws10-core/) as of 2026-11-30 and keeps
 working with servers that implement earlier drafts. Filesystem operations map onto LWS requests:
 
 | Filesystem | LWS |
 |---|---|
 | directory | `lws:Container` |
 | file | `lws:DataResource` |
-| `readdir` | `GET` container as `application/lws+json`, read its `items` (paged with `Link: rel="next"`) |
+| `readdir` | `GET` container as JSON-LD in the LWS profile (`application/ld+json; profile="https://www.w3.org/ns/lws/v1"`), read its `items` (paged with `Link: rel="next"`) |
 | path lookup | walk container listings from the mounted container (URIs need not mirror the hierarchy) |
 | read | `GET` with `Range` |
 | create / `mkdir` | `POST` to the parent container (with a `Slug` name hint; the server assigns the URI) |

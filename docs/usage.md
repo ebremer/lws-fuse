@@ -14,7 +14,7 @@ client**: it speaks only HTTP and the W3C Linked Web Storage protocol and vocabu
 (`https://www.w3.org/ns/lws#`), over `java.net.http`, and carries no Solid-specific code and no
 LDP (LWS defines its own containment model). It follows the
 [LWS 1.0 core protocol](https://w3c.github.io/lws-protocol/lws10-core/) as of w3c/lws-protocol
-`181ed0d` (2026-10-23), and keeps working with servers that implement earlier drafts.
+`81768d3` (2026-11-30), and keeps working with servers that implement earlier drafts.
 
 Access follows LWS authorization: the storage names an authorization server, where the client
 exchanges an authentication credential (an OpenID Connect ID token, a self-issued
@@ -54,7 +54,7 @@ model:
 | Filesystem operation | LWS request |
 |----------------------|-------------|
 | `getattr` (stat)     | from the parent container's listing; `HEAD` only for the root, for a file whose size the listing omits, or at the hierarchical URI when the listing is forbidden |
-| `readdir` (list dir) | `GET` the container as `application/lws+json`, read its `items`, following `Link: rel="next"` pages |
+| `readdir` (list dir) | `GET` the container as JSON-LD in the LWS profile, read its `items`, following `Link: rel="next"` pages |
 | `read`               | `GET` with an HTTP `Range` header, through a per-handle read-ahead |
 | `write`              | buffer the whole resource in a temporary file, then upload it on close |
 | `create`             | register a new empty file locally; on first close, `POST` it to the parent container, with a `Slug` header suggesting its name |
@@ -67,7 +67,8 @@ model:
 | `rename` (directory), otherwise | the same for every entry in the tree, then `DELETE` the original entry by entry |
 | `truncate`           | resize the buffer; truncating to zero needs no download |
 
-If the URL you mount serves a **storage description** (`application/lws+cid`, or JSON typed
+If the URL you mount serves a **storage description** (`application/cid`, `application/lws+cid` from
+earlier drafts, or JSON typed
 `Storage`), the client mounts the `StorageRoot` it names instead. If that check fails, the URL is
 mounted as given, with a warning in the log. The mounted storage's description (linked from every
 response with `rel="https://www.w3.org/ns/lws#storage"`) is read when a rename first needs to know
@@ -90,8 +91,8 @@ that ignores `Range` is
 detected on the first read, and the file is then downloaded once instead of on every read. A
 paginated container is walked to the end transparently, so `ls` shows all members.
 
-Metadata comes from the listing: each member's `type`, `format` (media type), `size` and
-`modified`. When a listing omits a file's size, a `HEAD` supplies `Content-Length` and
+Metadata comes from the listing: each member's `type`, `modified`, and the `format` (media type)
+and `size` of its first `representations` entry (or of the member itself, from earlier drafts). When a listing omits a file's size, a `HEAD` supplies `Content-Length` and
 `Last-Modified`. A listing also answers lookups of names it does not contain, so the probes Windows
 Explorer and editors make for `desktop.ini`, `Thumbs.db` or swap files cost nothing.
 
@@ -418,7 +419,7 @@ Metadata Document or OpenID Federation entity for the client, and the Device Aut
 Once mounted, use it like any folder. Assuming a Linux mount at `/tmp/lws`:
 
 ```bash
-ls -l /tmp/lws                       # readdir  -> GET container (application/lws+json), its items
+ls -l /tmp/lws                       # readdir  -> GET container (JSON-LD, LWS profile), its items
 cat /tmp/lws/notes.txt               # read     -> GET (Range)
 cp ./photo.jpg /tmp/lws/photo.jpg    # create+write -> POST to the container (name hint photo.jpg) on close
 mkdir /tmp/lws/projects              # mkdir    -> POST to the container (Link: type Container)
@@ -647,7 +648,7 @@ self-issued did:key / controlled-identifier JWTs, and holds their keys.
 |-------|----------------|
 | `LWSFileSystem` | `FuseStubFS` subclass; maps FUSE callbacks to `LWSClient` calls, manages handles, write buffers, the attribute and listing caches, directory rename and the unmount flush, builds the `AuthProvider` from config, and provides `main`. |
 | `LWSClient` | The LWS protocol client over `java.net.http`: navigation by containment (path → URI through listings, cached), `POST` create (with a `Slug` name hint), `PUT` update, `DELETE` (also `Depth: infinity`, for library use), moves (a JSON Patch of the linkset's `up` link), `Range` reads, streamed downloads, storage discovery, conditional uploads, bounded retries, and authentication via an `AuthProvider` (401 → new credentials → retry). Thread-safe and FUSE-agnostic. |
-| `ContainerListing` | Parses one listing page: `application/lws+json` as plain JSON, or Turtle (the LWS profile, or earlier-draft servers) with Jena. |
+| `ContainerListing` | Parses one listing page: JSON-LD in the LWS profile (or `application/lws+json`) as plain JSON, or Turtle (the LWS profile, or earlier-draft servers) with Jena. |
 | `StorageDescription` | Parses a storage description: its `StorageRoot` and its `MoveResource` capability. |
 | `Links` | Parses `Link` headers (RFC 8288); the client follows `next` pages, reads `type`, and follows `linkset` and the storage link. |
 | `OpenFile` | A per-path, reference-counted write buffer spooled to a temporary file: lazy load, in-place edit/truncate, and a single conditional upload of a snapshot on flush (`PUT`, or `POST` for a new file). |
@@ -726,15 +727,21 @@ records everything reachable.
 
 The LWS [core protocol](https://w3c.github.io/lws-protocol/lws10-core/),
 [vocabulary](https://w3c.github.io/lws-protocol/lws10-vocab/) and authentication suites are W3C
-drafts that still change. This client follows w3c/lws-protocol `181ed0d` (2026-10-23):
-- Containers are listed as `application/lws+json`: `id`, `type`, `totalItems`, and `items` whose
-  members carry `id`, `type`, `format`, `size` and `modified`. The client follows
-  `Link: rel="next"` from page to page. The JSON-LD context (`https://www.w3.org/ns/lws/v1`) is
-  not published yet, and the specification advises against fetching contexts at runtime, so the
-  listing is read as plain JSON with those property names. Only `application/lws+json` is sure
-  to have that shape, and servers must honor it, so the client asks for it first. Other RDF media
-  types may carry the LWS profile (`profile="https://www.w3.org/ns/lws/v1"`); Turtle is parsed
-  as RDF either way.
+drafts that still change. This client follows w3c/lws-protocol `81768d3` (2026-11-30: the core
+Working Draft of 23 November 2026 and the LWS OAuth Profile):
+- Containers are listed as JSON-LD in the LWS profile, `application/ld+json; profile="https://www.w3.org/ns/lws/v1"`:
+  `id`, `type`, `totalItems`, and `items` whose members carry `id`, `type`, `modified` and, for a
+  data resource, `representations`, each with a `format` and a `size`; the client takes the first
+  one's. The client follows `Link: rel="next"` from page to page. The JSON-LD context
+  (`https://www.w3.org/ns/lws/v1`) is not published yet, and the specification advises against
+  fetching contexts at runtime, so the listing is read as plain JSON with those property names.
+  Only JSON-LD in the LWS profile is sure to have that shape, and servers must honor it, so the
+  client asks for it first; `application/lws+json` (the earlier drafts' name, whose members carry
+  their own `format` and `size`) and `application/json` come after it. Other RDF media types may
+  carry the LWS profile (`profile="https://www.w3.org/ns/lws/v1"`); Turtle is parsed as RDF
+  either way.
+- The storage description is a controlled identifier document, `application/cid`
+  (`application/lws+cid` in the earlier drafts).
 - Resources are created with `POST` and a server-assigned URI, updated with `PUT`, and deleted
   with `DELETE`. The specification names no way to suggest a name; the client sends a `Slug`
   header, which servers may ignore. URIs are not assumed to mirror the hierarchy, and URIs the
