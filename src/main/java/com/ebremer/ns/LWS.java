@@ -63,4 +63,6 @@ public final class LWS {
     public static final Property tag = ResourceFactory.createProperty(NS + "tag");
     public static final Property partOf = ResourceFactory.createProperty(NS + "partOf");
     public static final Property representation = ResourceFactory.createProperty(NS + "representation");
+    /** A contained data resource's representations, each with a format and size (w3c/lws-protocol#277). */
+    public static final Property representations = ResourceFactory.createProperty(NS + "representations");
 }

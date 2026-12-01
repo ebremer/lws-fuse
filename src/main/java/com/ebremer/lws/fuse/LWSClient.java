@@ -60,8 +60,9 @@ import org.slf4j.LoggerFactory;
  *
  * <p><b>Operations</b> (LWS core §9, HTTP binding):
  * <ul>
- *   <li>read — {@code GET} (with {@code Range}) / {@code HEAD}; a container is listed as
- *       {@code application/lws+json} (Turtle from servers following earlier drafts is accepted
+ *   <li>read — {@code GET} (with {@code Range}) / {@code HEAD}; a container is listed as JSON-LD
+ *       in the LWS profile, {@code application/ld+json; profile="https://www.w3.org/ns/lws/v1"}
+ *       ({@code application/lws+json} and Turtle from servers following earlier drafts are accepted
  *       too), walking {@code Link: rel="next"} pages;</li>
  *   <li>create — {@code POST} to the parent container (with {@code Link: <lws:Container>;
  *       rel="type"} for a container); the server assigns the identifier, and its {@code Location}
@@ -80,7 +81,8 @@ import org.slf4j.LoggerFactory;
  * the trailing-slash convention is only a fallback.
  *
  * <p><b>Discovery.</b> {@link #storageRoot} follows a storage description
- * ({@code application/lws+cid}) to its {@code StorageRoot} service. The mounted storage's own
+ * ({@code application/cid}, or {@code application/lws+cid} from servers following earlier drafts)
+ * to its {@code StorageRoot} service. The mounted storage's own
  * description, found through {@code Link: rel="https://www.w3.org/ns/lws#storage"}, is read
  * when its capabilities are first needed.
  *
@@ -102,12 +104,13 @@ public final class LWSClient {
     private static final String LINK_CONTAINER_TYPE = "<" + ContainerListing.CONTAINER_IRI + ">; rel=\"type\"";
     private static final String LINK_DATA_RESOURCE_TYPE = "<" + ContainerListing.DATA_RESOURCE_IRI + ">; rel=\"type\"";
     /**
-     * Only {@code application/lws+json} is sure to have the LWS container shape, and servers must
-     * honor it. The rest serve earlier-draft servers, for which {@code application/ld+json} and
-     * {@code application/json} were the same document, and Turtle came before that.
+     * Only JSON-LD in the LWS profile is sure to have the LWS container shape, and servers must
+     * honor it (since the core draft of 23 November 2026, w3c/lws-protocol#307). The rest serve
+     * earlier-draft servers: {@code application/lws+json} was the required type until then, before
+     * that {@code application/json} was the same document, and Turtle came before that.
      */
-    private static final String LISTING_ACCEPT =
-            "application/lws+json, application/ld+json;q=0.9, application/json;q=0.8, text/turtle;q=0.5";
+    private static final String LISTING_ACCEPT = "application/ld+json; profile=\"https://www.w3.org/ns/lws/v1\", "
+            + "application/lws+json;q=0.9, application/json;q=0.8, text/turtle;q=0.5";
     private static final String LINKSET_ACCEPT = "application/linkset+json";
     private static final String JSON_PATCH = "application/json-patch+json";
     private static final int MAX_CONTAINER_PAGES = 10_000;
@@ -248,7 +251,8 @@ public final class LWSClient {
 
     /**
      * The storage root container to mount for {@code url}: if {@code url} serves an LWS storage
-     * description ({@code application/lws+cid}, or a JSON document typed {@code Storage}), the
+     * description ({@code application/cid}, {@code application/lws+cid}, or a JSON document typed
+     * {@code Storage}), the
      * {@code serviceEndpoint} of its {@code StorageRoot} service, exactly as given; otherwise the
      * resource {@code url} names (after any redirects), taken to be a container. As a convenience
      * for typed URLs, if nothing is at {@code url} and its path lacks a trailing {@code '/'}, the
@@ -277,7 +281,8 @@ public final class LWSClient {
         }
         URI here = r.uri();
         String ct = r.headers().firstValue("Content-Type").orElse("");
-        boolean description = ct.toLowerCase(Locale.ROOT).startsWith("application/lws+cid");
+        String mt = ContainerListing.mediaType(ct);
+        boolean description = mt.equals("application/cid") || mt.equals("application/lws+cid");
         if (Links.hasType(r.headers(), here, ContainerListing.CONTAINER_IRI)
                 || !(description || ContainerListing.isJson(ct))) {
             return here;
