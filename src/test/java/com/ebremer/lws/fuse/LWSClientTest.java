@@ -107,6 +107,19 @@ class LWSClientTest {
         assertTrue(server.requests.contains("GET /alice/"));
     }
 
+    /** A server of the drafts before 23 November 2026: application/lws+json, a member's own format and size. */
+    @Test
+    void listReadsAServerOfTheEarlierDrafts() {
+        server.earlierDraftMedia = true;
+        server.putFile("/alice/a.ttl", "<s> <p> <o> .".getBytes(UTF_8), "text/turtle");
+
+        LWSClient.Member a = byName(client.list("/")).get("a.ttl");
+        assertEquals(13, a.size());
+        assertEquals("text/turtle", a.contentType());
+        assertEquals(server.base(), client.storageRoot(server.storageDescription()),
+                "an application/lws+cid storage description is followed too");
+    }
+
     @Test
     void listAcceptsTypeArraysFullIrisAndAbsoluteIds() {
         String base = server.base().toString();

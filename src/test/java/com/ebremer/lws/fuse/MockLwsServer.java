@@ -29,18 +29,22 @@ import java.util.regex.Pattern;
 
 /**
  * An in-memory LWS server for tests and manual mounts, following the LWS 1.0 core protocol
- * (w3c/lws-protocol, 2026-10-23):
+ * (w3c/lws-protocol, 2026-11-30):
  * <ul>
- *   <li>a container is listed as {@code application/lws+json} ({@code id}, {@code type},
- *       {@code totalItems}, {@code items} with {@code id}/{@code type}/{@code format}/{@code size}/
- *       {@code modified}), paged with {@code Link: rel="first"/"next"} headers;</li>
+ *   <li>a container is listed as JSON-LD in the LWS profile
+ *       ({@code application/ld+json; profile="https://www.w3.org/ns/lws/v1"}: {@code id}, {@code type},
+ *       {@code totalItems}, {@code items} with {@code id}/{@code type}/{@code modified} and, for a data
+ *       resource, {@code representations} of {@code format}/{@code size}), paged with
+ *       {@code Link: rel="first"/"next"} headers ({@code application/lws+json} with a member's own
+ *       {@code format}/{@code size} under {@link #earlierDraftMedia});</li>
  *   <li>resources are created with {@code POST} to a container ({@code Slug} names them,
  *       {@code Link: <lws:Container>; rel="type"} makes a container), answered with {@code 201} and
  *       {@code Location}; {@code PUT} only updates ({@code 404} for a missing resource) and honors
  *       {@code If-Match}; {@code DELETE} refuses non-empty containers unless {@code Depth: infinity};</li>
  *   <li>every {@code GET}/{@code HEAD} carries an {@code ETag} and {@code Link} headers for
  *       {@code type}, {@code up}, {@code linkset} and {@code lws#storage}; {@code /storage} is the
- *       storage description ({@code application/lws+cid}), readable without a token;</li>
+ *       storage description ({@code application/cid}; {@code application/lws+cid} under
+ *       {@link #earlierDraftMedia}), readable without a token;</li>
  *   <li>{@code <resource>.meta} is its linkset ({@code application/linkset+json}); after
  *       {@link #allowMoves}, the description has a {@code MoveResource} capability and a JSON
  *       Patch of the {@code up} link moves the resource;</li>
@@ -118,6 +122,12 @@ public final class MockLwsServer implements AutoCloseable {
     public volatile boolean flatIds;
     /** Ignore the Slug: name created resources {@code <slug>-srv}. */
     public volatile boolean renameOnCreate;
+    /**
+     * The media types and member shape of the drafts before 23 November 2026:
+     * {@code application/lws+json} listings whose members state their own {@code format} and
+     * {@code size}, and an {@code application/lws+cid} storage description.
+     */
+    public volatile boolean earlierDraftMedia;
     /** List only the required member properties (id, type, format), not size or modified. */
     public volatile boolean minimalListing;
     /** Support recursive DELETE ({@code Depth: infinity}). */
@@ -354,7 +364,7 @@ public final class MockLwsServer implements AutoCloseable {
     }
 
     private void description(HttpExchange ex) throws IOException {
-        ex.getResponseHeaders().set("Content-Type", "application/lws+cid");
+        ex.getResponseHeaders().set("Content-Type", earlierDraftMedia ? "application/lws+cid" : "application/cid");
         String capability = !moveDataResources ? ""
                 : ",\"capability\":[{\"type\":\"MoveResource\",\"appliesTo\":[\"DataResource\""
                 + (moveContainers ? ",\"Container\"" : "") + "],\"preservesIdentifier\":" + preserveIdentifiers + "}]";
@@ -495,7 +505,8 @@ public final class MockLwsServer implements AutoCloseable {
         metadataHeaders(ex, path, r);
         if (r.container) {
             boolean turtle = legacy;
-            ex.getResponseHeaders().set("Content-Type", turtle ? "text/turtle" : "application/lws+json");
+            ex.getResponseHeaders().set("Content-Type", turtle ? "text/turtle"
+                    : earlierDraftMedia ? "application/lws+json" : "application/ld+json; profile=\"https://www.w3.org/ns/lws/v1\"");
             ex.getResponseHeaders().set("Vary", "Accept");
             String override = listingOverrides.get(path);
             byte[] listing = (override != null ? override
@@ -696,11 +707,17 @@ public final class MockLwsServer implements AutoCloseable {
             Res r = resources.get(m);
             sb.append(i > from ? "," : "").append("{\"id\":\"").append(m).append("\",\"type\":\"")
                     .append(r.container ? "Container" : "DataResource").append('"');
-            if (!r.container) {
+            if (!r.container && earlierDraftMedia) {
                 sb.append(",\"format\":\"").append(r.contentType).append('"');
                 if (!minimalListing) {
                     sb.append(",\"size\":").append(r.data.length);
                 }
+            } else if (!r.container) {
+                sb.append(",\"representations\":[{\"format\":\"").append(r.contentType).append('"');
+                if (!minimalListing) {
+                    sb.append(",\"size\":").append(r.data.length);
+                }
+                sb.append("}]");
             }
             if (!minimalListing) {
                 sb.append(",\"modified\":\"").append(MODIFIED_ISO).append('"');

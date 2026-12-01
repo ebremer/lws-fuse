@@ -761,6 +761,32 @@ The rest is editorial (#264, #265, #268–#273, #275) or implementation reports 
   - Moves to another storage are never attempted (the destination is always in the mount).
   - The only server verified is `../lws-server`, whose author wrote this client too (C-10).
 
+### Update to w3c/lws-protocol `81768d3` (2026-11-30)
+
+Spec changes after `181ed0d` that concern the client (core Working Draft of 23 November 2026):
+- JSON-LD in the LWS profile, `application/ld+json; profile="https://www.w3.org/ns/lws/v1"`,
+  replaces `application/lws+json` as the container media type (#307);
+- `application/cid` replaces `application/lws+cid` for the storage description (#306);
+- a data resource member describes its `representations` (`format`, `size`) instead of its own
+  `format` and `size` (#277);
+- core's Authentication and Authorization moved, unchanged, into the LWS OAuth Profile (#299).
+
+The rest is editorial (#293, #301) or tooling (#316, #319).
+- [x] **C-33 Listings in the LWS profile.** `LISTING_ACCEPT` asks for JSON-LD in the LWS profile
+  first, then `application/lws+json;q=0.9`, `application/json;q=0.8` and Turtle; any `+json`
+  answer is read as the listing.
+- [x] **C-34 Representations.** `ContainerListing` takes a data resource's format and size from its
+  first `representations` entry that names a format (a single object counts as a list of one), in
+  JSON and in RDF (an `lws:representations` node), and falls back to the member's own (earlier
+  drafts). `LWS.representations` added.
+- [x] **C-35 `application/cid`.** `StorageDescription.ACCEPT` leads with `application/cid`, and
+  `storageRoot` recognizes it, as well as `application/lws+cid`.
+- [x] **C-36 Tests.** The mock server serves the current drafts by default, and the earlier media
+  types and member shape under `earlierDraftMedia`; new `ContainerListingTest` (5) and
+  `LWSClientTest.listReadsAServerOfTheEarlierDrafts`. `LWSFileSystemTest.stop` no longer fails
+  when `start` skipped the test for want of a FUSE library (the 35 tests errored in WSL).
+  - *Verified:* 217 tests pass (Windows Maven, WinFsp).
+
 ## P3 — Docs and small cleanups
 
 - [x] **P3-6 Docs have drifted from the code.**

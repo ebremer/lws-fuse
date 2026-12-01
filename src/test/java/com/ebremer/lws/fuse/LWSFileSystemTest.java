@@ -52,7 +52,10 @@ class LWSFileSystemTest {
 
     @AfterEach
     void stop() {
-        fs.shutdown();
+        // Null when start() aborted for want of a FUSE library: the test is skipped, not failed.
+        if (fs != null) {
+            fs.shutdown();
+        }
         server.close();
     }
 

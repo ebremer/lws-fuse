@@ -35,16 +35,21 @@ import org.apache.jena.vocabulary.RDF;
 /**
  * Parses one page of a container listing.
  *
- * <p>The LWS container representation (media type {@code application/lws+json}) is a fixed JSON-LD
- * shape. Only that media type is sure to have it; earlier drafts made {@code application/ld+json}
- * and {@code application/json} the same document, so they are read the same way. Other RDF media
- * types now carry the LWS profile ({@code profile="https://www.w3.org/ns/lws/v1"}), RDF that is
- * isomorphic to it.
+ * <p>The LWS container representation (JSON-LD in the LWS profile,
+ * {@code application/ld+json; profile="https://www.w3.org/ns/lws/v1"}, since the core draft of 23
+ * November 2026; {@code application/lws+json} before it) is a fixed JSON-LD shape. Only that media
+ * type is sure to have it; earlier drafts named it {@code application/lws+json} and made
+ * {@code application/json} the same document, so they are read the same way. Other RDF media types
+ * carry the LWS profile too, RDF that is isomorphic to it.
  * <pre>
  * { "@context": "https://www.w3.org/ns/lws/v1", "id": "…", "type": "Container", "totalItems": 2,
- *   "items": [ { "id": "…", "type": "DataResource", "format": "text/plain", "size": 47,
+ *   "items": [ { "id": "…", "type": "DataResource",
+ *                "representations": [ { "format": "text/plain", "size": 47 } ],
  *                "modified": "2025-11-24T12:00:00Z" }, … ] }
  * </pre>
+ * A data resource's media type and size are those of its first representation
+ * (w3c/lws-protocol#277); a member of the earlier drafts states its own {@code format} and
+ * {@code size}, and is read so.
  * It is read as plain JSON with those property names: the context document is not published, and
  * the specification advises clients not to fetch contexts at runtime. A {@code type} may be a
  * string or an array, in compact ({@code Container}), prefixed ({@code lws:Container}) or full
@@ -52,7 +57,8 @@ import org.apache.jena.vocabulary.RDF;
  *
  * <p>Turtle (or other RDF), in the LWS profile or from servers following earlier drafts, is parsed with Jena,
  * accepting {@code lws:items} or the older {@code lws:contains}, member metadata as
- * {@code schema:size}/{@code dcterms:modified}/{@code dcterms:format} (or the older
+ * {@code dcterms:modified} and, on the member's first {@code lws:representations} node or else the
+ * member itself, {@code schema:size}/{@code dcterms:format} (or the older
  * {@code lws:sizeInBytes}/{@code lws:mediaType}), and in-body {@code lws:first}/{@code lws:next}
  * paging links.
  *
@@ -103,7 +109,7 @@ final class ContainerListing {
         return parseRdf(body, contentType, pageUri);
     }
 
-    // ------------------------------------------------------------------ JSON (application/lws+json)
+    // ------------------------------------------------------------------ JSON (the LWS profile)
 
     private static Page parseJson(byte[] body, URI pageUri) {
         JsonObject root;
@@ -147,16 +153,35 @@ final class ContainerListing {
         }
         Boolean container = jsonKind(first(o, "type", "@type"));
         boolean isContainer = container != null ? container : (uri.getPath() != null && uri.getPath().endsWith("/"));
+        // Since #277 a data resource's format and size are its representations'; before, its own.
+        JsonObject rep = firstRepresentation(o);
+        JsonObject holder = rep != null ? rep : o;
         long size = -1;
-        JsonValue s = first(o, "size", "schema:size", "sizeInBytes");
+        JsonValue s = first(holder, "size", "schema:size", "sizeInBytes");
         if (s instanceof JsonNumber num) {
             size = Math.max(-1, num.longValue());
         } else if (s instanceof JsonString str) {
             size = parseLong(str.getString());
         }
         long mtime = epochSeconds(string(first(o, "modified", "dcterms:modified")));
-        String format = string(first(o, "format", "dcterms:format", "contentType", "mediaType"));
+        String format = string(first(holder, "format", "dcterms:format", "contentType", "mediaType"));
         return new Entry(uri, isContainer, isContainer ? 0 : size, mtime, isContainer ? null : blankToNull(format));
+    }
+
+    /**
+     * A member's first representation that states a format, or {@code null}: its
+     * {@code representations} are a list, or a single object, of {@code {format, size}}.
+     */
+    private static JsonObject firstRepresentation(JsonObject o) {
+        JsonValue reps = first(o, "representations", "lws:representations", LWS.NS + "representations");
+        List<JsonValue> list = reps instanceof JsonArray a ? a
+                : reps instanceof JsonObject obj ? List.of(obj) : List.of();
+        for (JsonValue v : list) {
+            if (v instanceof JsonObject rep && first(rep, "format", "dcterms:format") instanceof JsonString) {
+                return rep;
+            }
+        }
+        return null;
     }
 
     /** {@code true} for a container type, {@code false} for a data resource, {@code null} if neither is stated. */
@@ -242,10 +267,11 @@ final class ContainerListing {
                     }
                     boolean container = member.hasProperty(RDF.type, LWS.Container)
                             || (!member.hasProperty(RDF.type, LWS.DataResource) && uri.getPath() != null && uri.getPath().endsWith("/"));
+                    Resource rep = representation(member);
                     entries.add(new Entry(uri, container,
-                            container ? 0 : longValue(member, SIZE),
+                            container ? 0 : longValue(rep, SIZE),
                             epochSeconds(lexical(member, MODIFIED)),
-                            container ? null : blankToNull(lexical(member, FORMAT))));
+                            container ? null : blankToNull(lexical(rep, FORMAT))));
                 }
             } finally {
                 it.close();
@@ -256,6 +282,25 @@ final class ContainerListing {
             next = firstUri(model, LWS.first, pageUri);   // the container only links its first page
         }
         return new Page(entries, next);
+    }
+
+    /**
+     * The node that carries a member's format and size: its first {@code lws:representations} node
+     * with a format (#277), or else the member itself (the earlier drafts).
+     */
+    private static Resource representation(Resource member) {
+        StmtIterator it = member.listProperties(LWS.representations);
+        try {
+            while (it.hasNext()) {
+                RDFNode o = it.next().getObject();
+                if (o.isResource() && lexical(o.asResource(), FORMAT) != null) {
+                    return o.asResource();
+                }
+            }
+        } finally {
+            it.close();
+        }
+        return member;
     }
 
     private static String lexical(Resource subject, Property[] predicates) {

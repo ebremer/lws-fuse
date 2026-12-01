@@ -24,9 +24,14 @@ import java.util.List;
  */
 public record StorageDescription(URI id, URI storageRoot, MoveCapability move) {
 
-    /** The {@code Accept} of a request for a URL that may be a storage description (or a container). */
-    public static final String ACCEPT =
-            "application/lws+cid, application/lws+json;q=0.9, application/ld+json;q=0.8, application/json;q=0.7";
+    /**
+     * The {@code Accept} of a request for a URL that may be a storage description (or a container):
+     * a controlled identifier document, {@code application/cid} (w3c/lws-protocol#306), or
+     * {@code application/lws+cid} as the drafts before 23 November 2026 named it, then the JSON
+     * forms a container is listed in.
+     */
+    public static final String ACCEPT = "application/cid, application/lws+cid;q=0.9, application/ld+json;q=0.8, "
+            + "application/lws+json;q=0.7, application/json;q=0.6";
 
     /**
      * A {@code MoveResource} capability: clients may change the {@code up} link of a resource, and

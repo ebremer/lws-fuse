@@ -93,7 +93,7 @@ Most tests run against in-JVM mocks: `MockLwsServer`, which follows the LWS 1.0 
 with switches for earlier-draft servers, URIs that don't mirror the hierarchy, and servers that
 name new resources themselves; and `auth/MockOpenIdServer`, an OpenID provider that is also an
 LWS authorization server. The rest are plain unit tests. They cover:
-- the LWS client: `application/lws+json` and Turtle listings, `Link` and in-body paging, listing
+- the LWS client: JSON-LD (the LWS profile, or `application/lws+json` from earlier drafts) and Turtle listings, `Link` and in-body paging, listing
   pages on another origin refused, navigation by containment, `stat` from the parent listing,
   sizes from a range request, `POST` creation (the `PUT` fallback, and a single container
   refusing `POST`), conditional updates (also when write responses carry no `ETag`), a
