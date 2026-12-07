@@ -14,7 +14,7 @@ framework**.
 
 Mount an LWS storage (or any container in it) as a drive letter (Windows) or directory
 (Linux/macOS) and use it like any folder. The client follows the
-[LWS 1.0 core protocol](https://w3c.github.io/lws-protocol/lws10-core/) as of 2026-11-30 and keeps
+[LWS 1.0 core protocol](https://w3c.github.io/lws-protocol/lws10-core/) as of 2026-12-03 and keeps
 working with servers that implement earlier drafts. Filesystem operations map onto LWS requests:
 
 | Filesystem | LWS |
@@ -109,6 +109,7 @@ Full details, DPoP, and refresh-token reuse are in the [usage guide](docs/usage.
 
 - LWS core protocol — <https://w3c.github.io/lws-protocol/lws10-core/>
 - LWS vocabulary — <https://w3c.github.io/lws-protocol/lws10-vocab/>
+- LWS OAuth Profile (authorization) — <https://w3c.github.io/lws-protocol/lws10-oauth/>
 - LWS auth — OpenID Connect — <https://w3c.github.io/lws-protocol/lws10-authn-openid/>
 - LWS auth — SSI Controlled Identifier — <https://w3c.github.io/lws-protocol/lws10-authn-ssi-cid/>
 - LWS auth — SAML — <https://w3c.github.io/lws-protocol/lws10-authn-saml/>

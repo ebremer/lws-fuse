@@ -14,7 +14,7 @@ client**: it speaks only HTTP and the W3C Linked Web Storage protocol and vocabu
 (`https://www.w3.org/ns/lws#`), over `java.net.http`, and carries no Solid-specific code and no
 LDP (LWS defines its own containment model). It follows the
 [LWS 1.0 core protocol](https://w3c.github.io/lws-protocol/lws10-core/) as of w3c/lws-protocol
-`81768d3` (2026-11-30), and keeps working with servers that implement earlier drafts.
+`c301ba4` (2026-12-03), and keeps working with servers that implement earlier drafts.
 
 Access follows LWS authorization: the storage names an authorization server, where the client
 exchanges an authentication credential (an OpenID Connect ID token, a self-issued
@@ -286,9 +286,10 @@ credential of the [LWS OpenID suite](https://w3c.github.io/lws-protocol/lws10-au
 exchanged at the storage's authorization server, and a refresh obtains a new one when it expires
 (most providers return one on refresh; if yours does not, the log says to log in again). LWS
 expects the client id, which appears as the ID token's `azp`, to be a URI, such as a Client ID
-Metadata Document URL, and the ID token's subject to be a URI too. The client logs a warning when
-the ID token has no `azp`, or its subject or the client id is not a URI, since the authorization
-server may then refuse it; an unsigned ID token (`alg` `none`) is refused outright:
+Metadata Document URL, and the ID token's subject to be a URI too. The ID token's `aud` must
+include that client id. The client logs a warning when the ID token has no `azp`, its `aud` leaves
+out the client id, or its subject or the client id is not a URI, since the authorization server
+may then refuse it; an unsigned ID token (`alg` `none`) is refused outright:
 
 ```bash
 java -Dlws.login=true -Dlws.issuer=https://op.example.org -Dlws.clientId=https://app.example/client.json \
@@ -363,7 +364,8 @@ Configuration mistakes stop the tool at startup instead:
 `iss`/`sub`/`client_id` are a `did:key:…` URI derived from a locally-held key. This is the
 [controlled-identifier suite](https://w3c.github.io/lws-protocol/lws10-authn-ssi-cid/) with a DID
 subject, so the authorization server must list `did:key` among its
-`subject_identifier_types_supported` (the client warns if it does not):
+`subject_identifier_types_supported` (the client warns if it does not). Every authorization server
+must take `https` subjects:
 
 ```bash
 java -Dlws.auth=did-key -jar target/lws-fuse-1.0.0.jar https://example.org/alice/
@@ -727,8 +729,9 @@ records everything reachable.
 
 The LWS [core protocol](https://w3c.github.io/lws-protocol/lws10-core/),
 [vocabulary](https://w3c.github.io/lws-protocol/lws10-vocab/) and authentication suites are W3C
-drafts that still change. This client follows w3c/lws-protocol `81768d3` (2026-11-30: the core
-Working Draft of 23 November 2026 and the LWS OAuth Profile):
+drafts that still change. This client follows w3c/lws-protocol `c301ba4` (2026-12-03: the core,
+the [LWS OAuth Profile](https://w3c.github.io/lws-protocol/lws10-oauth/) and the authentication
+suites):
 - Containers are listed as JSON-LD in the LWS profile, `application/ld+json; profile="https://www.w3.org/ns/lws/v1"`:
   `id`, `type`, `totalItems`, and `items` whose members carry `id`, `type`, `modified` and, for a
   data resource, `representations`, each with a `format` and a `size`; the client takes the first
@@ -754,13 +757,17 @@ Working Draft of 23 November 2026 and the LWS OAuth Profile):
   then `lws-configuration`, then a token exchange for the storage. The OpenID,
   controlled-identifier and SAML suites supply the credentials. Where drafts have spelled
   something two ways, both are accepted: `id_token` (now also in the specification's example) and
-  `id-token` token types, and `"https"` and `"https:"` identifier types. A protected resource
+  `id-token` token types, and `"https"` (now the specification's form) and `"https:"` identifier
+  types. An ID token's `aud` must include the client identifier (it only should, up to
+  2026-11-30); the client warns if it does not. A protected resource
   metadata document may require DPoP-bound access tokens; this client only obtains `Bearer`
   ones, and logs a warning.
 - A storage may let clients move resources between containers by changing their `up` link
   (a `MoveResource` capability); the client then moves with a JSON Patch of the linkset. Other
-  linkset changes, notifications, the index services, and access requests and grants are not
-  used by a filesystem.
+  linkset changes, notifications and the index services are not used by a filesystem, and nor
+  are [access requests and grants](https://w3c.github.io/lws-protocol/lws10-access/) or their
+  [ODRL access profile](https://w3c.github.io/lws-protocol/lws10-odrl-profile/), which now have
+  specifications of their own.
 
 Earlier drafts used `lws:contains`, in-body `lws:ContainerPage` paging, `PUT` creation, the
 `as_uri`/`realm` challenge and direct credential presentation; the client still understands
