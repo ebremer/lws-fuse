@@ -10,6 +10,8 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import com.ebremer.lws.fuse.auth.MockOpenIdServer.Reply;
+import com.nimbusds.jwt.JWTClaimsSet;
+import com.nimbusds.jwt.PlainJWT;
 import java.io.IOException;
 import java.net.URI;
 import java.net.http.HttpClient;
@@ -211,6 +213,31 @@ class OpenIdAuthProviderTest {
         cfg.dpop = new DPoP();
 
         assertEquals("Bearer at1", authorize(provider(cfg)));
+    }
+
+    /** The LWS OpenID suite (since 2026-12-03, #315): {@code aud} MUST include the client identifier, {@code azp}. */
+    @Test
+    void theIdTokensAudienceMustIncludeTheClient() {
+        String app = "https://app.example/id";
+        assertNull(OpenIdAuthProvider.clientMissingFromAudience(jwt(app, app), "other"), "a string aud");
+        assertNull(OpenIdAuthProvider.clientMissingFromAudience(jwt(app, List.of("https://as.example", app)), null));
+        assertEquals(app, OpenIdAuthProvider.clientMissingFromAudience(jwt(app, List.of("https://as.example")), app));
+        assertEquals(app, OpenIdAuthProvider.clientMissingFromAudience(jwt(app, null), app), "no aud");
+        // With no azp, the configured client id is the one to look for.
+        assertNull(OpenIdAuthProvider.clientMissingFromAudience(jwt(null, "app"), "app"));
+        assertEquals("app", OpenIdAuthProvider.clientMissingFromAudience(jwt(null, app), "app"));
+        assertNull(OpenIdAuthProvider.clientMissingFromAudience(jwt(null, app), null), "nothing to check");
+        assertNull(OpenIdAuthProvider.clientMissingFromAudience("not a JWT", "app"), "left to the server");
+    }
+
+    private static String jwt(String azp, Object aud) {
+        JWTClaimsSet.Builder claims = new JWTClaimsSet.Builder().subject("https://id.example/alice").claim("azp", azp);
+        if (aud instanceof String s) {
+            claims.audience(s);
+        } else if (aud instanceof List<?> l) {
+            claims.audience(l.stream().map(String::valueOf).toList());
+        }
+        return new PlainJWT(claims.build()).serialize();
     }
 
     private OpenIdAuthProvider.Config config() {

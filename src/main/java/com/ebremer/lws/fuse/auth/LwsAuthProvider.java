@@ -352,6 +352,13 @@ public final class LwsAuthProvider implements AuthProvider {
                 || (CredentialSource.ID_TOKEN.equals(tokenType) && ID_TOKEN_HYPHENATED.equals(listed));
     }
 
+    /**
+     * Warn if the server's {@code subject_identifier_types_supported} leaves out the credential's
+     * subject. Its values are scheme names ({@code "https"}) or {@code "did:"} and a method; the
+     * drafts up to 2026-11-30 wrote a scheme as {@code "https:"}. A server of the current drafts
+     * must take {@code https} subjects and list {@code "https"}, so one that leaves it out follows
+     * earlier drafts or none: the warning stays, and the credential is sent anyway.
+     */
     private void checkIdentifierType(ServerMetadata md, CredentialSource.Credential cred) {
         if (cred.subject() == null) {
             return;
@@ -370,7 +377,7 @@ public final class LwsAuthProvider implements AuthProvider {
         }
     }
 
-    /** "https" for an https URI; "did:&lt;method&gt;" for a DID (LWS core, authorization server metadata). */
+    /** "https" for an https URI; "did:&lt;method&gt;" for a DID (LWS OAuth Profile, Authorization Server Metadata). */
     static String identifierType(String subject) {
         String s = subject.toLowerCase(Locale.ROOT);
         if (s.startsWith("did:")) {

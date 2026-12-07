@@ -13,6 +13,7 @@ import java.text.ParseException;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
@@ -170,8 +171,10 @@ public final class OpenIdAuthProvider implements AuthProvider, CredentialSource 
 
     /**
      * What the LWS OpenID suite asks of the ID token: it must be signed, and it carries the LWS
-     * subject in {@code sub} (a URI) and the client identifier (a URI) in {@code azp}. An unsigned
-     * token is refused; anything else is only reported, since the authorization server decides.
+     * subject in {@code sub} (a URI) and the client identifier (a URI) in {@code azp}, which its
+     * {@code aud} must include. An unsigned token is refused; anything else is only reported, since
+     * the authorization server decides (and the drafts up to 2026-11-30 only said {@code aud}
+     * SHOULD include the client identifier).
      */
     private void checkIdToken(String token) {
         JWT jwt;
@@ -188,6 +191,11 @@ public final class OpenIdAuthProvider implements AuthProvider, CredentialSource 
             warnOnce("azp", "The ID token has no azp claim, where the LWS OpenID suite carries the client "
                     + "identifier; the authorization server may refuse it");
         }
+        String missing = clientMissingFromAudience(token, config.clientId);
+        if (missing != null) {
+            warnOnce("aud", "The ID token's audience {} does not include the client identifier {}, as the LWS "
+                    + "OpenID suite requires; the authorization server may refuse it", audience(token), missing);
+        }
         String sub = claim(token, "sub");
         if (sub != null && !isAbsoluteUri(sub)) {
             warnOnce("sub", "The ID token's subject {} is not a URI, as LWS requires; the authorization "
@@ -196,6 +204,27 @@ public final class OpenIdAuthProvider implements AuthProvider, CredentialSource 
         if (config.clientId != null && !isAbsoluteUri(config.clientId)) {
             warnOnce("client", "The client id {} is not a URI, as LWS expects (for example a Client ID "
                     + "Metadata Document URL); the authorization server may refuse it", config.clientId);
+        }
+    }
+
+    /**
+     * The client identifier that the ID token's {@code aud} must include (LWS OpenID suite) but
+     * does not: its {@code azp}, or, failing that, {@code clientId}. Null if it is included, or
+     * if there is none to check or the token cannot be read.
+     */
+    static String clientMissingFromAudience(String idToken, String clientId) {
+        String azp = claim(idToken, "azp");
+        String client = azp != null ? azp : clientId;
+        List<String> aud = audience(idToken);
+        return client == null || aud == null || aud.contains(client) ? null : client;
+    }
+
+    /** The ID token's {@code aud}, a string or an array (empty if absent); null if unreadable. */
+    private static List<String> audience(String jwt) {
+        try {
+            return JWTParser.parse(jwt).getJWTClaimsSet().getAudience();
+        } catch (Exception unparseable) {
+            return null;
         }
     }
 
