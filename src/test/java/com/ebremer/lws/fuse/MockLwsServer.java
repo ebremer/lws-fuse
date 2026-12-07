@@ -29,7 +29,7 @@ import java.util.regex.Pattern;
 
 /**
  * An in-memory LWS server for tests and manual mounts, following the LWS 1.0 core protocol
- * (w3c/lws-protocol, 2026-11-30):
+ * (w3c/lws-protocol, 2026-12-03):
  * <ul>
  *   <li>a container is listed as JSON-LD in the LWS profile
  *       ({@code application/ld+json; profile="https://www.w3.org/ns/lws/v1"}: {@code id}, {@code type},

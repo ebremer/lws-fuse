@@ -610,6 +610,9 @@ The client was brought up to date with the LWS 1.0 drafts at w3c/lws-protocol `9
     resources and linksets alike. JSON Merge Patch (`application/merge-patch+json`) is only an
     optional alternative. Any `PATCH` support should send JSON Patch.
   - *Since C-28:* linksets are read, and patched with JSON Patch, to move resources.
+  - *Spec change (`258e503`, 2026-12-03, #310):* access requests and grants left the core for
+    specifications of their own, LWS Access Requests and Grants (`lws10-access`) and the ODRL
+    Access Profile (`lws10-odrl-profile`).
 - [ ] **C-12 Servers that ignore `Slug`.** They make the mount show generated names, since names
   come from URIs and the container representation has no title. Nothing to do on the client unless
   the spec adds a name property.
@@ -786,6 +789,32 @@ The rest is editorial (#293, #301) or tooling (#316, #319).
   `LWSClientTest.listReadsAServerOfTheEarlierDrafts`. `LWSFileSystemTest.stop` no longer fails
   when `start` skipped the test for want of a FUSE library (the 35 tests errored in WSL).
   - *Verified:* 217 tests pass (Windows Maven, WinFsp).
+
+### Update to w3c/lws-protocol `c301ba4` (2026-12-03)
+
+Spec changes after `81768d3` that concern the client:
+- the LWS OpenID suite: the ID token's `aud` MUST (was SHOULD) include the client identifier (#315,
+  after OpenID Connect Core §3.1.3.7);
+- the LWS OAuth Profile: `subject_identifier_types_supported` values are scheme names (`"https"`,
+  where the text said `"https:"`) or `did:` and a method. Every authorization server MUST support
+  `https` subjects, and a list that is present MUST include `"https"` (#312);
+- access requests and grants left the core for `lws10-access` and `lws10-odrl-profile` (#310). The
+  client never used them (C-11).
+
+The vocabulary is unchanged.
+- [x] **C-37 The ID token's audience.** `OpenIdAuthProvider` warns once when the ID token's `aud`
+  leaves out the client identifier: its `azp`, or `-Dlws.clientId` if it has none. It only warns,
+  like the suite's other checks: the authorization server decides, and up to 2026-11-30 servers
+  could accept such a token. New test `OpenIdAuthProviderTest.theIdTokensAudienceMustIncludeTheClient`.
+- [x] **C-38 Subject identifier types.** No change in behavior: the client already took `"https"`
+  and `"https:"` alike, with `["https"]` as the default. It still warns about an `https` subject when
+  the list leaves `"https"` out: such a server follows earlier drafts, or none. Javadoc updated.
+- [x] **C-39 Docs and vocabulary.** README, docs and the mock name `c301ba4`/2026-12-03; the spec
+  lists add the LWS OAuth Profile; docs/usage.md points to the new access specifications.
+  `LWS.Representation` and `LWS.representations`, current terms since `81768d3`, move out of the
+  earlier-draft section of `com.ebremer.ns.LWS`.
+  - *Verified:* 218 tests pass (Windows Maven). Checking for `-Dlws.clientId` even when the token
+    has an `azp` fails the new test.
 
 ## P3 — Docs and small cleanups
 
