@@ -75,4 +75,29 @@ class ContainerListingTest {
         assertEquals("text/plain", e.format());
         assertEquals(11, e.size());
     }
+
+    /**
+     * Properties a storage exposes from a member's auxiliary description (w3c/lws-protocol#323, the
+     * core draft of 14 December 2026) are keyed by full IRIs, so a description's own
+     * {@code dcterms:modified}, {@code dcterms:format}, size or {@code rdf:type} never stands in for
+     * the server's.
+     */
+    @Test
+    void propertiesExposedFromADescriptionDoNotReplaceTheServersOwn() {
+        ContainerListing.Entry e = json("""
+                {"id": "f.txt",
+                 "http://purl.org/dc/terms/title": {"@value": "Notes", "@language": "en"},
+                 "http://purl.org/dc/terms/modified": {"@value": "1999-12-31T23:59:59Z",
+                                                       "@type": "http://www.w3.org/2001/XMLSchema#dateTime"},
+                 "http://purl.org/dc/terms/format": "text/html",
+                 "https://schema.org/size": 1,
+                 "http://www.w3.org/1999/02/22-rdf-syntax-ns#type": {"@id": "https://www.w3.org/ns/lws#Container"},
+                 "type": "DataResource",
+                 "representations": [{"format": "text/plain", "size": 5}],
+                 "modified": "2025-01-01T00:00:00Z"}""").get(0);
+        assertEquals(false, e.container());
+        assertEquals("text/plain", e.format());
+        assertEquals(5, e.size());
+        assertEquals(1735689600L, e.mtimeSeconds());
+    }
 }

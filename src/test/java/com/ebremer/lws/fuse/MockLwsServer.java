@@ -29,7 +29,7 @@ import java.util.regex.Pattern;
 
 /**
  * An in-memory LWS server for tests and manual mounts, following the LWS 1.0 core protocol
- * (w3c/lws-protocol, 2026-12-03):
+ * (w3c/lws-protocol, 2026-12-14):
  * <ul>
  *   <li>a container is listed as JSON-LD in the LWS profile
  *       ({@code application/ld+json; profile="https://www.w3.org/ns/lws/v1"}: {@code id}, {@code type},
@@ -47,7 +47,10 @@ import java.util.regex.Pattern;
  *       {@link #earlierDraftMedia}), readable without a token;</li>
  *   <li>{@code <resource>.meta} is its linkset ({@code application/linkset+json}); after
  *       {@link #allowMoves}, the description has a {@code MoveResource} capability and a JSON
- *       Patch of the {@code up} link moves the resource;</li>
+ *       Patch of the {@code up} link moves the resource. With {@link #userDefinedLinks}, the
+ *       linkset and the {@code Link} headers also carry user-defined links anchored at another
+ *       resource. With {@link #exposedMetadata}, the description has an {@code ExposedMetadata}
+ *       capability and listings carry properties from each member's description;</li>
  *   <li>with {@link #requiredToken} set, requests without that bearer token get {@code 401} with an
  *       LWS challenge ({@code resource_metadata}, or {@code as_uri} and {@code realm} with
  *       {@link #asUriChallenge}) and a storage link; protected resource metadata is served under
@@ -58,12 +61,13 @@ import java.util.regex.Pattern;
  * {@code POST} (405), {@code PUT} creates, Turtle listings with in-body paging.
  *
  * <p>For a live mount, run it standalone:
- * {@code java -cp target/test-classes com.ebremer.lws.fuse.MockLwsServer [port] [flat] [legacy] [move]}.
+ * {@code java -cp target/test-classes com.ebremer.lws.fuse.MockLwsServer [port] [flat] [legacy] [move] [links] [exposed]}.
  */
 public final class MockLwsServer implements AutoCloseable {
 
     public static final String ROOT = "/alice/";
     private static final String LWS = "https://www.w3.org/ns/lws#";
+    private static final String DCTERMS = "http://purl.org/dc/terms/";
     private static final String LAST_MODIFIED = "Wed, 01 Jan 2025 00:00:00 GMT";
     private static final String MODIFIED_ISO = "2025-01-01T00:00:00Z";
     private static final Pattern RANGE = Pattern.compile("bytes=(\\d+)-(\\d+)");
@@ -158,6 +162,23 @@ public final class MockLwsServer implements AutoCloseable {
     public volatile boolean preserveIdentifiers = true;
     /** When positive, answer every linkset {@code PATCH} with this status and move nothing. */
     public volatile int moveStatus;
+    /** The body of the last linkset {@code PATCH}. */
+    public volatile String lastLinksetPatch;
+    /**
+     * Links as the core draft of 14 December 2026 allows (#323). Each linkset starts with a
+     * user-defined link context anchored at {@code #about}, a fragment of the resource and so
+     * another resource, with a {@code next} link and a {@code type} link of the other kind. The
+     * {@code Link} headers repeat those links, first, with that anchor. The resource's own
+     * links are in the second context, and its {@code type} and {@code linkset} headers carry an
+     * explicit anchor naming the resource itself.
+     */
+    public volatile boolean userDefinedLinks;
+    /**
+     * An {@code ExposedMetadata} capability (#323). Each listed member carries a
+     * {@code dcterms:title} and a {@code dcterms:modified} of 1999, as if from its description,
+     * keyed by full IRIs.
+     */
+    public volatile boolean exposedMetadata;
     /** Send an {@code ETag} on POST/PUT responses (LWS requires one only on GET/HEAD). */
     public volatile boolean etagOnWrites = true;
     /** Send {@code Content-Length} on HEAD responses (HTTP lets a server omit it). */
@@ -365,9 +386,15 @@ public final class MockLwsServer implements AutoCloseable {
 
     private void description(HttpExchange ex) throws IOException {
         ex.getResponseHeaders().set("Content-Type", earlierDraftMedia ? "application/lws+cid" : "application/cid");
-        String capability = !moveDataResources ? ""
-                : ",\"capability\":[{\"type\":\"MoveResource\",\"appliesTo\":[\"DataResource\""
-                + (moveContainers ? ",\"Container\"" : "") + "],\"preservesIdentifier\":" + preserveIdentifiers + "}]";
+        List<String> capabilities = new ArrayList<>();
+        if (exposedMetadata) {
+            capabilities.add("{\"type\":\"ExposedMetadata\",\"properties\":[\"" + DCTERMS + "title\",\"" + DCTERMS + "modified\"]}");
+        }
+        if (moveDataResources) {
+            capabilities.add("{\"type\":\"MoveResource\",\"appliesTo\":[\"DataResource\""
+                    + (moveContainers ? ",\"Container\"" : "") + "],\"preservesIdentifier\":" + preserveIdentifiers + "}");
+        }
+        String capability = capabilities.isEmpty() ? "" : ",\"capability\":[" + String.join(",", capabilities) + "]";
         send(ex, 200, ("{\"@context\":[\"https://www.w3.org/ns/cid/v1\",\"https://www.w3.org/ns/lws/v1\"],"
                 + "\"id\":\"" + storageDescription() + "\",\"type\":\"Storage\"" + capability + ","
                 + "\"service\":[{\"type\":\"StorageRoot\",\"serviceEndpoint\":\""
@@ -399,7 +426,12 @@ public final class MockLwsServer implements AutoCloseable {
     }
 
     private String linksetDocument(String path, Res r) {
-        StringBuilder sb = new StringBuilder("{\"linkset\":[{\"anchor\":\"").append(path).append('"');
+        StringBuilder sb = new StringBuilder("{\"linkset\":[");
+        if (userDefinedLinks) {
+            sb.append("{\"anchor\":\"").append(about(path)).append("\",\"next\":[{\"href\":\"").append(elsewhere())
+                    .append("\"}],\"type\":[{\"href\":\"").append(otherType(r)).append("\"}]},");
+        }
+        sb.append("{\"anchor\":\"").append(anchorOf(path)).append('"');
         if (r.parent != null) {
             sb.append(",\"up\":[{\"href\":\"").append(r.parent).append("\"}]");
         }
@@ -408,8 +440,33 @@ public final class MockLwsServer implements AutoCloseable {
         return sb.append("}]}").toString();
     }
 
-    /** Apply a JSON Patch that tests and replaces {@code /linkset/0/up/0/href}: a move (LWS core, Moving Resources). */
+    /** The {@code anchor} of a resource's own link context, as its linkset writes it. */
+    private String anchorOf(String path) {
+        return userDefinedLinks ? origin() + path : path;
+    }
+
+    /** The resource the {@link #userDefinedLinks} are about: a fragment of {@code path}, so another one. */
+    private String about(String path) {
+        return origin() + path + "#about";
+    }
+
+    /** The target of the user-defined {@code next} link. */
+    private String elsewhere() {
+        return origin() + ROOT + "elsewhere";
+    }
+
+    /** The type the user-defined {@code type} link names: the other kind than {@code r}'s. */
+    private static String otherType(Res r) {
+        return LWS + (r.container ? "DataResource" : "Container");
+    }
+
+    /**
+     * Apply a JSON Patch of the resource's own link context, {@code /linkset/<i>}: tests of its
+     * {@code anchor} and its {@code up} target, and a replacement of that target, which is a move
+     * (LWS core, Moving Resources).
+     */
     private void patchLinkset(HttpExchange ex, String path, Res r, byte[] body) throws IOException {
+        lastLinksetPatch = new String(body, UTF_8);
         if (moveStatus > 0) {
             send(ex, moveStatus, null);
             return;
@@ -433,11 +490,19 @@ public final class MockLwsServer implements AutoCloseable {
             return;
         }
         String destination = null;
+        String context = "/linkset/" + (userDefinedLinks ? 1 : 0);
         try (JsonReader reader = Json.createReader(new ByteArrayInputStream(body))) {
             for (JsonValue v : reader.readArray()) {
                 JsonObject op = v.asJsonObject();
                 String value = op.getString("value", null);
-                if (!"/linkset/0/up/0/href".equals(op.getString("path", null)) || r.parent == null) {
+                if ((context + "/anchor").equals(op.getString("path", null)) && "test".equals(op.getString("op", ""))) {
+                    if (!anchorOf(path).equals(value)) {
+                        send(ex, 409, null);   // the test failed
+                        return;
+                    }
+                    continue;
+                }
+                if (!(context + "/up/0/href").equals(op.getString("path", null)) || r.parent == null) {
                     send(ex, 422, null);
                     return;
                 }
@@ -538,8 +603,15 @@ public final class MockLwsServer implements AutoCloseable {
         var h = ex.getResponseHeaders();
         h.set("ETag", r.etag());
         h.set("Last-Modified", LAST_MODIFIED);
-        h.add("Link", "<" + LWS + (r.container ? "Container" : "DataResource") + ">; rel=\"type\"");
-        h.add("Link", "<" + path + ".meta>; rel=\"linkset\"; type=\"application/linkset+json\"");
+        if (userDefinedLinks) {   // first, where a client that ignored anchors would take them as the resource's
+            h.add("Link", "<" + elsewhere() + ">; rel=\"next\"; anchor=\"" + about(path) + "\"");
+            h.add("Link", "<" + otherType(r) + ">; rel=\"type\"; anchor=\"" + about(path) + "\"");
+        }
+        // links about the resource itself may name it as their anchor (here relative, then absolute)
+        h.add("Link", "<" + LWS + (r.container ? "Container" : "DataResource") + ">; rel=\"type\""
+                + (userDefinedLinks ? "; anchor=\"" + path + "\"" : ""));
+        h.add("Link", "<" + path + ".meta>; rel=\"linkset\"; type=\"application/linkset+json\""
+                + (userDefinedLinks ? "; anchor=\"" + origin() + path + "\"" : ""));
         h.add("Link", "<" + storageDescription() + ">; rel=\"" + LWS + "storage\"");
         if (r.parent != null) {
             h.add("Link", "<" + r.parent + ">; rel=\"up\"");
@@ -705,8 +777,13 @@ public final class MockLwsServer implements AutoCloseable {
         for (int i = from; i < to; i++) {
             String m = members.get(i);
             Res r = resources.get(m);
-            sb.append(i > from ? "," : "").append("{\"id\":\"").append(m).append("\",\"type\":\"")
-                    .append(r.container ? "Container" : "DataResource").append('"');
+            sb.append(i > from ? "," : "").append("{\"id\":\"").append(m).append('"');
+            if (exposedMetadata) {   // from the member's description, serialized as JSON-LD gives the same RDF
+                sb.append(",\"").append(DCTERMS).append("title\":{\"@value\":").append(Json.createValue(nameOf(m)))
+                        .append(",\"@language\":\"en\"},\"").append(DCTERMS)
+                        .append("modified\":{\"@value\":\"1999-12-31T23:59:59Z\",\"@type\":\"http://www.w3.org/2001/XMLSchema#dateTime\"}");
+            }
+            sb.append(",\"type\":\"").append(r.container ? "Container" : "DataResource").append('"');
             if (!r.container && earlierDraftMedia) {
                 sb.append(",\"format\":\"").append(r.contentType).append('"');
                 if (!minimalListing) {
@@ -816,9 +893,10 @@ public final class MockLwsServer implements AutoCloseable {
 
     /**
      * Standalone server for manual mounts, seeded with a couple of files:
-     * {@code MockLwsServer [port] [flat] [legacy] [move]} ({@code flat}: URIs that do not mirror
-     * the hierarchy; {@code legacy}: earlier-draft behavior; {@code move}: clients may move
-     * resources and containers, keeping their URIs).
+     * {@code MockLwsServer [port] [flat] [legacy] [move] [links] [exposed]} ({@code flat}: URIs
+     * that do not mirror the hierarchy; {@code legacy}: earlier-draft behavior; {@code move}:
+     * clients may move resources and containers, keeping their URIs; {@code links}:
+     * {@link #userDefinedLinks}; {@code exposed}: {@link #exposedMetadata}).
      */
     public static void main(String[] args) throws Exception {
         int port = args.length > 0 ? Integer.parseInt(args[0]) : 8765;
@@ -829,6 +907,8 @@ public final class MockLwsServer implements AutoCloseable {
         if (flags.contains("move")) {
             s.allowMoves(true, true);
         }
+        s.userDefinedLinks = flags.contains("links");
+        s.exposedMetadata = flags.contains("exposed");
         s.verbose = true;
         s.putFile(ROOT + "hello.txt", "Hello from the mock LWS server\n");
         s.mkdir(ROOT + "docs/");

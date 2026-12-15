@@ -53,7 +53,10 @@ import org.apache.jena.vocabulary.RDF;
  * It is read as plain JSON with those property names: the context document is not published, and
  * the specification advises clients not to fetch contexts at runtime. A {@code type} may be a
  * string or an array, in compact ({@code Container}), prefixed ({@code lws:Container}) or full
- * IRI form; {@code id}s are resolved against the page URI.
+ * IRI form; {@code id}s are resolved against the page URI. A storage with an
+ * {@code ExposedMetadata} capability may add properties from each member's auxiliary description
+ * resource (w3c/lws-protocol#323). Those are keyed by full IRIs and are ignored, so an exposed
+ * {@code http://purl.org/dc/terms/modified} never stands in for the server's own {@code modified}.
  *
  * <p>Turtle (or other RDF), in the LWS profile or from servers following earlier drafts, is parsed with Jena,
  * accepting {@code lws:items} or the older {@code lws:contains}, member metadata as
