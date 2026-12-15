@@ -99,15 +99,17 @@ LWS authorization server. The rest are plain unit tests. They cover:
   refusing `POST`), conditional updates (also when write responses carry no `ETag`), a
   `Location` on another origin, recursive delete, storage discovery (a root without a trailing
   `/`, a typed URL missing one), Range reads and streamed downloads, retries, status →
-  error-kind mapping, and credential failures;
+  error-kind mapping, and credential failures; `Link` headers about other resources (by their
+  `anchor`) and properties a storage exposes from descriptions, both ignored;
 - path → URI mapping: percent-encoding, and paths that must never escape the mounted container;
 - LWS authorization: the `401` challenge (several challenges; protected resource metadata and the
   storage description checked against the request; the earlier `as_uri`/`realm` challenge and
   realm containment, and no downgrade to it), authorization-server metadata and the credential types it accepts, token exchange and renewal, non-`Bearer`
   tokens refused, no direct credential for a server that speaks LWS authorization, and the
   credential of each suite (ID token, self-issued JWT, SAML);
-- moving resources: the `MoveResource` capability, the JSON Patch of a linkset's `up` link,
-  containers, servers that re-identify moved resources or refuse the move;
+- moving resources: the `MoveResource` capability, the JSON Patch of a linkset's `up` link (with
+  a `test` of its context's `anchor`), linksets with user-defined link contexts, containers,
+  servers that re-identify moved resources or refuse the move;
 - the FUSE callbacks: handles, file and directory rename (moved on the server where it can, else
   copied, including the `EXDEV` limit), unlink,
   failed and conflicting uploads, truncation, the attribute cache, media types, read-ahead and
