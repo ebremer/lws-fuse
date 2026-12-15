@@ -613,9 +613,16 @@ The client was brought up to date with the LWS 1.0 drafts at w3c/lws-protocol `9
   - *Spec change (`258e503`, 2026-12-03, #310):* access requests and grants left the core for
     specifications of their own, LWS Access Requests and Grants (`lws10-access`) and the ODRL
     Access Profile (`lws10-odrl-profile`).
+  - *Spec change (`dee55cc`, 2026-12-14, #323):* a resource's metadata is its linkset and an
+    auxiliary description resource (`rel="describedby"`, Turtle; the earlier "metadata
+    resource"), and a storage may copy description properties into listings (`ExposedMetadata`).
+    Either could back extended attributes.
 - [ ] **C-12 Servers that ignore `Slug`.** They make the mount show generated names, since names
   come from URIs and the container representation has no title. Nothing to do on the client unless
   the spec adds a name property.
+  - *Since `dee55cc` (2026-12-14, #323):* listings may carry properties from members' descriptions
+    (`ExposedMetadata`), such as a label. A label is not a name: it need not be unique, nor stay put
+    when the resource is renamed. Names still come from URIs.
 
 ### Review against w3c/lws-protocol `ef02548` (2026-10-05)
 
@@ -815,6 +822,62 @@ The vocabulary is unchanged.
   earlier-draft section of `com.ebremer.ns.LWS`.
   - *Verified:* 218 tests pass (Windows Maven). Checking for `-Dlws.clientId` even when the token
     has an `azp` fails the new test.
+
+### Update to w3c/lws-protocol `dee55cc` (2026-12-14)
+
+Spec changes after `c301ba4` that concern the client, all in the core's new Metadata section
+(#323):
+- every container and data resource has a linkset resource (`application/linkset+json`, where
+  every link context object MUST have an explicit `anchor`) and an auxiliary description resource
+  (`describedby`, `text/turtle`), which replaces the "metadata resource";
+- links are server-managed by relation type: `linkset`, `describedby` and `lws#storage` are
+  read-only, exactly one each, anchored at the resource. `type` (`Container` or `DataResource`,
+  plus types clients add) and `up` may be changed by clients within limits. Every other relation
+  is user-defined, and clients may add such links with any anchor;
+- a `GET`/`HEAD` response MUST carry every link in the linkset as a `Link` header; links anchored
+  at the resource itself MAY omit `anchor`;
+- an `ExposedMetadata` capability (`properties`: a set of IRIs) lets listings carry those
+  properties from members' descriptions, keyed by full IRIs;
+- the old section's rules on managing linksets (`Allow`/`Accept-Patch`, JSON Patch, `ETag`) are
+  gone with it. Moving Resources still requires JSON Patch for a move, and Update Resource still
+  describes `PUT`/`PATCH` of a linkset.
+
+The rest is an implementation report (#327).
+- [x] **C-40 Links about other resources.** `Links` reads each link's `anchor`, and `first` and
+  `hasType` take only links about the response's resource: no `anchor`, or one naming the
+  resource itself (resolved against the response URI). A fragment of the resource is another
+  resource. Before, a user-defined `next` anchored elsewhere was followed as the listing's next
+  page, failing the listing. And where the listing is private, a `type` anchored elsewhere could
+  make a file a directory.
+- [x] **C-41 Linksets with user-defined contexts.** `parseLinkset` skips contexts anchored at a
+  fragment of the resource. It also looks past a context of the resource that has no `up` link,
+  where before it gave up and the rename copied. The move's JSON Patch now also `test`s the
+  context's `anchor`, as the spec's note on positional pointers suggests. `../lws-server` accepts
+  that test (its `MoveResourceTest` sends one).
+- [x] **C-42 Exposed metadata, vocabulary and tests.** Exposed properties in listings are
+  ignored, so an exposed `dcterms:modified` never replaces the server's `modified`.
+  `LWS.ExposedMetadata` and `LWS.properties` added; `LWS.MetadataResource` is marked an
+  earlier-draft term. The mock server gains `userDefinedLinks` (a `#about` context first in each
+  linkset, its links first in the headers, explicit anchors on the resource's own links) and
+  `exposedMetadata`. New `LinksTest` (4), a `ContainerListingTest` and six `LWSClientTest`s.
+  - *Verified:* 229 tests pass, 11 of them new, with Windows Maven and WinFsp, and in WSL (where
+    the 35 FUSE tests skip).
+  - *Mutation check:* each of six mutations fails at least one new test. The mutations: anchors
+    ignored, a fragment taken as the resource, every anchor taken as another resource, giving up
+    at a context without `up`, no anchor `test`, and an empty anchor resolved with `URI.resolve`.
+  - *Live:* not run against `../lws-server`, which follows `c301ba4` and so serves none of the
+    new links.
+- [ ] **C-43 Open points.**
+  - In RDF listings, an exposed `dcterms:modified` has the same predicate as the server's
+    `modified`, so the two cannot be told apart. The client asks for JSON-LD first, where the keys
+    differ, and reads Turtle only from servers that do not honor that.
+  - A user-defined `next` anchored at a container itself is indistinguishable from a page link.
+    The spec could reserve the paging relations.
+  - `type` may have targets that clients add. A resource typed both `Container` and
+    `DataResource` is read as a container.
+  - Spec text: the description relation is spelled `decribedBy` (the registered relation is
+    `describedby`), and Update Resource's example still puts a `describedby` link to a schema in
+    a linkset, where that relation is now read-only and server-managed. The client uses neither.
 
 ## P3 — Docs and small cleanups
 

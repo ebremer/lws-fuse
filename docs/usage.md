@@ -14,7 +14,7 @@ client**: it speaks only HTTP and the W3C Linked Web Storage protocol and vocabu
 (`https://www.w3.org/ns/lws#`), over `java.net.http`, and carries no Solid-specific code and no
 LDP (LWS defines its own containment model). It follows the
 [LWS 1.0 core protocol](https://w3c.github.io/lws-protocol/lws10-core/) as of w3c/lws-protocol
-`c301ba4` (2026-12-03), and keeps working with servers that implement earlier drafts.
+`dee55cc` (2026-12-14), and keeps working with servers that implement earlier drafts.
 
 Access follows LWS authorization: the storage names an authorization server, where the client
 exchanges an authentication credential (an OpenID Connect ID token, a self-issued
@@ -539,7 +539,8 @@ names it.
   client then moves a file (or, if the capability's `appliesTo` includes `Container`, a directory
   with everything in it) into another directory under the same name by patching that link in the
   resource's linkset, conditional on the linkset's `ETag`. The server makes the move atomically,
-  and the resource keeps its content, its linkset metadata and, normally, its URI. A server that
+  and the resource keeps its content, its metadata (its linkset and description) and, normally,
+  its URI. A server that
   gives the moved resource a new URI says so in its response, and the mount follows it. Open files
   follow too. If the server refuses the move as unsupported (`405`, `409`, `415`, `422`, …), the
   client copies instead, as below. A `403` is reported as `EACCES`, since a copy would need the
@@ -548,8 +549,9 @@ names it.
   assigns. So a new name, or a move the storage does not make, copies. A file is downloaded,
   uploaded under the new name, and the original deleted. A directory has every entry copied to
   the new name, and then the original is deleted. It is not atomic, it costs one download and
-  one upload per file, and linkset metadata (a title, a license) stays behind with the deleted
-  original. The original is then deleted entry by entry, never with one
+  one upload per file, and the original's metadata (links such as a license, a description such
+  as a title) is not copied, so it is lost with the original. The original is deleted entry by
+  entry, never with one
   recursive `DELETE`: a listing shows only what you may access, so a recursive delete could remove
   members that were never copied (those make the container's `DELETE` fail instead). If copying
   fails part-way, the original is left intact, and the partial copy is left in place and
@@ -584,9 +586,11 @@ names it.
   mount's origin; a listing that pages elsewhere fails with `EIO`, and members on other origins
   are ignored. LWS access tokens are only sent on the origin, and within the storage, they were
   issued for.
-- **Metadata resources are not exposed.** Each resource's linkset (`rel="linkset"`, user-managed
-  links such as a title or license) is not mapped onto the filesystem; changing a file's content
-  leaves it alone. The client only writes to a linkset to move a resource.
+- **Metadata is not exposed.** A resource's linkset (`rel="linkset"`: its links, user-defined ones
+  such as a license among them) and its description (`rel="describedby"`: RDF such as a title) are
+  not mapped onto the filesystem, and changing a file's content leaves them alone. Properties a
+  storage copies from descriptions into its listings (an `ExposedMetadata` capability) are
+  ignored too. The client only writes to a linkset to move a resource.
 
 ---
 
@@ -652,7 +656,7 @@ self-issued did:key / controlled-identifier JWTs, and holds their keys.
 | `LWSClient` | The LWS protocol client over `java.net.http`: navigation by containment (path → URI through listings, cached), `POST` create (with a `Slug` name hint), `PUT` update, `DELETE` (also `Depth: infinity`, for library use), moves (a JSON Patch of the linkset's `up` link), `Range` reads, streamed downloads, storage discovery, conditional uploads, bounded retries, and authentication via an `AuthProvider` (401 → new credentials → retry). Thread-safe and FUSE-agnostic. |
 | `ContainerListing` | Parses one listing page: JSON-LD in the LWS profile (or `application/lws+json`) as plain JSON, or Turtle (the LWS profile, or earlier-draft servers) with Jena. |
 | `StorageDescription` | Parses a storage description: its `StorageRoot` and its `MoveResource` capability. |
-| `Links` | Parses `Link` headers (RFC 8288); the client follows `next` pages, reads `type`, and follows `linkset` and the storage link. |
+| `Links` | Parses `Link` headers (RFC 8288), and reads only the links about the resource itself (no `anchor`, or one naming it); the client follows `next` pages, reads `type`, and follows `linkset` and the storage link. |
 | `OpenFile` | A per-path, reference-counted write buffer spooled to a temporary file: lazy load, in-place edit/truncate, and a single conditional upload of a snapshot on flush (`PUT`, or `POST` for a new file). |
 | `ReadAhead` | Per-handle read-ahead block with a window that grows on sequential reads. |
 | `ResourceInfo` | Immutable stat record (`directory`, `size`, `mtimeSeconds`, `contentType`). |
@@ -729,7 +733,7 @@ records everything reachable.
 
 The LWS [core protocol](https://w3c.github.io/lws-protocol/lws10-core/),
 [vocabulary](https://w3c.github.io/lws-protocol/lws10-vocab/) and authentication suites are W3C
-drafts that still change. This client follows w3c/lws-protocol `c301ba4` (2026-12-03: the core,
+drafts that still change. This client follows w3c/lws-protocol `dee55cc` (2026-12-14: the core,
 the [LWS OAuth Profile](https://w3c.github.io/lws-protocol/lws10-oauth/) and the authentication
 suites):
 - Containers are listed as JSON-LD in the LWS profile, `application/ld+json; profile="https://www.w3.org/ns/lws/v1"`:
@@ -762,8 +766,19 @@ suites):
   2026-11-30); the client warns if it does not. A protected resource
   metadata document may require DPoP-bound access tokens; this client only obtains `Bearer`
   ones, and logs a warning.
+- A resource's metadata is in its linkset (`application/linkset+json`, where every link context
+  now names its `anchor`) and in a description resource (`rel="describedby"`, Turtle), which the
+  earlier drafts called a metadata resource. Since 2026-12-14, a response carries every link in
+  the linkset as a `Link` header, user-defined links included, and those may be anchored at other
+  resources. The client reads only the links about the resource itself: no `anchor`, or one naming
+  the resource (a fragment of it is another resource). A storage may copy properties from the
+  descriptions into its listings (an `ExposedMetadata` capability), keyed by full IRIs. The client
+  ignores them, so they never stand in for the server's own `modified`, `type` or
+  representations.
 - A storage may let clients move resources between containers by changing their `up` link
-  (a `MoveResource` capability); the client then moves with a JSON Patch of the linkset. Other
+  (a `MoveResource` capability); the client then moves with a JSON Patch of the linkset that
+  tests the anchor of the resource's link context and its `up` target before replacing that
+  target. Other
   linkset changes, notifications and the index services are not used by a filesystem, and nor
   are [access requests and grants](https://w3c.github.io/lws-protocol/lws10-access/) or their
   [ODRL access profile](https://w3c.github.io/lws-protocol/lws10-odrl-profile/), which now have

@@ -9,7 +9,7 @@ import org.apache.jena.rdf.model.ResourceFactory;
  *
  * <p>Project-local vocabulary constants (a drop-in for the terms formerly provided by
  * {@code halcyon-core}), so the LWS client depends only on Jena, not on that artifact. Current as
- * of the LWS 1.0 vocabulary at w3c/lws-protocol {@code c301ba4} (2026-12-03); member metadata
+ * of the LWS 1.0 vocabulary at w3c/lws-protocol {@code dee55cc} (2026-12-14); member metadata
  * reuses {@code dcterms:modified}, and a representation's {@code dcterms:format} and
  * {@code schema:size}.
  *
@@ -37,6 +37,11 @@ public final class LWS {
     public static final Resource MoveResource = ResourceFactory.createResource(NS + "MoveResource");
     /** A representation of a data resource, described by its format and size (w3c/lws-protocol#277). */
     public static final Resource Representation = ResourceFactory.createResource(NS + "Representation");
+    /**
+     * A storage capability: container listings expose the {@link #properties} it names from each
+     * member's auxiliary description resource (w3c/lws-protocol#323).
+     */
+    public static final Resource ExposedMetadata = ResourceFactory.createResource(NS + "ExposedMetadata");
 
     // Properties
     public static final Property items = ResourceFactory.createProperty(NS + "items");
@@ -48,6 +53,8 @@ public final class LWS {
     public static final Property appliesTo = ResourceFactory.createProperty(NS + "appliesTo");
     /** Whether a storage keeps the URI of a moved resource. */
     public static final Property preservesIdentifier = ResourceFactory.createProperty(NS + "preservesIdentifier");
+    /** The IRIs of the properties an {@link #ExposedMetadata} capability exposes in container listings. */
+    public static final Property properties = ResourceFactory.createProperty(NS + "properties");
     /** Also the link relation that points from any storage resource to its storage. */
     public static final Property storage = ResourceFactory.createProperty(NS + "storage");
 
@@ -63,6 +70,7 @@ public final class LWS {
     /** Earlier drafts' size and media type; now {@code schema:size} and {@code dcterms:format}. */
     public static final Property sizeInBytes = ResourceFactory.createProperty(NS + "sizeInBytes");
     public static final Property mediaType = ResourceFactory.createProperty(NS + "mediaType");
+    /** Earlier drafts' metadata resource; the core now has an auxiliary description resource ({@code rel="describedby"}). */
     public static final Resource MetadataResource = ResourceFactory.createResource(NS + "MetadataResource");
     public static final Property tag = ResourceFactory.createProperty(NS + "tag");
     public static final Property partOf = ResourceFactory.createProperty(NS + "partOf");

@@ -14,7 +14,7 @@ framework**.
 
 Mount an LWS storage (or any container in it) as a drive letter (Windows) or directory
 (Linux/macOS) and use it like any folder. The client follows the
-[LWS 1.0 core protocol](https://w3c.github.io/lws-protocol/lws10-core/) as of 2026-12-03 and keeps
+[LWS 1.0 core protocol](https://w3c.github.io/lws-protocol/lws10-core/) as of 2026-12-14 and keeps
 working with servers that implement earlier drafts. Filesystem operations map onto LWS requests:
 
 | Filesystem | LWS |

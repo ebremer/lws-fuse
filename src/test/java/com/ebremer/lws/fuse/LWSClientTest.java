@@ -150,6 +150,51 @@ class LWSClientTest {
         assertEquals(1, server.count("GET", "/alice/"));
     }
 
+    /**
+     * Since the core draft of 14 December 2026 (#323), a response repeats every link in the
+     * linkset as a {@code Link} header, user-defined links anchored at other resources too: a
+     * {@code next} about another resource is not the listing's next page.
+     */
+    @Test
+    void listFollowsOnlyNextLinksAboutThePage() {
+        server.userDefinedLinks = true;
+        server.pageSize = 2;
+        server.putFile("/alice/a.txt", "a");
+        server.putFile("/alice/b.txt", "b");
+        server.mkdir("/alice/sub/");
+
+        assertEquals(Map.of("a.txt", false, "b.txt", false, "sub", true), kinds(byName(client.list("/"))));
+        assertTrue(server.requests.contains("GET /alice/?page=1"));
+        assertEquals(0, server.count("GET", "/alice/elsewhere"), "the next link anchored at #about is not followed");
+    }
+
+    /** Where the listing is private, a resource's kind comes from the {@code type} links about it, not those about others. */
+    @Test
+    void aPrivateListingLeavesTheKindToTypeLinksAboutTheResource() {
+        server.userDefinedLinks = true;
+        server.putFile("/alice/f.txt", "f");
+        server.mkdir("/alice/d/");
+
+        server.failNext(1, 403, null);   // the listing of /alice/
+        assertFalse(client.stat("/f.txt").directory(), "a Container type link about #about does not type the file");
+        server.failNext(1, 403, null);
+        assertTrue(client.stat("/d").directory(), "its own type link names it, with an explicit anchor");
+    }
+
+    /** A storage with an {@code ExposedMetadata} capability (#323): members carry properties from their descriptions too. */
+    @Test
+    void exposedMetadataLeavesTheServersOwnMetadataInPlace() {
+        server.exposedMetadata = true;
+        server.allowMoves(false, true);
+        server.putFile("/alice/notes.txt", "hello");
+
+        ResourceInfo file = client.stat("/notes.txt");
+        assertEquals(1735689600L, file.mtimeSeconds(), "the server's modified, not the description's of 1999");
+        assertEquals(5, file.size());
+        assertEquals("text/plain", file.contentType());
+        assertTrue(client.canMove(false), "the MoveResource capability is found after ExposedMetadata");
+    }
+
     @Test
     void earlierDraftTurtleListingsStillWork() {
         server.legacy = true;
@@ -571,12 +616,59 @@ class LWSClientTest {
         assertEquals("/linkset/1/up/1/href", ls.upPointer());
         assertEquals("/a/", ls.upHref());
         assertEquals("\"e1\"", ls.etag());
+        assertEquals("https://s.example/r", ls.anchor(), "as written");
+        assertEquals("/linkset/1/anchor", ls.anchorPointer());
 
         byte[] anonymous = "{\"linkset\":[{\"up\":[{\"href\":\"/a/\"}]}]}".getBytes(UTF_8);
-        assertEquals("/linkset/0/up/0/href",
-                LWSClient.parseLinkset(anonymous, linkset, URI.create("https://s.example/r"), null).upPointer());
+        LWSClient.Linkset earlier = LWSClient.parseLinkset(anonymous, linkset, URI.create("https://s.example/r"), null);
+        assertEquals("/linkset/0/up/0/href", earlier.upPointer());
+        assertNull(earlier.anchor(), "an earlier draft's only context, without an anchor");
         assertNull(LWSClient.parseLinkset("{\"linkset\":[{\"anchor\":\"/r\"}]}".getBytes(UTF_8), linkset,
                 URI.create("https://s.example/r"), null), "no up link to change");
+    }
+
+    /**
+     * Since 14 December 2026 (#323) a linkset may hold user-defined link contexts about other
+     * resources, a fragment of this one among them, and every context has an anchor.
+     */
+    @Test
+    void theUpLinkIsNotTakenFromAContextAboutAFragment() {
+        URI linkset = URI.create("https://s.example/meta/1");
+        byte[] doc = ("{\"linkset\":[{\"anchor\":\"https://s.example/r#it\",\"up\":[{\"href\":\"/elsewhere/\"}]},"
+                + "{\"anchor\":\"#it\",\"license\":[{\"href\":\"https://l.example/\"}]},"
+                + "{\"anchor\":\"https://s.example/r\",\"license\":[{\"href\":\"https://l.example/\"}]},"
+                + "{\"anchor\":\"/r\",\"up\":[{\"href\":\"/a/\"}]}]}").getBytes(UTF_8);
+        LWSClient.Linkset ls = LWSClient.parseLinkset(doc, linkset, URI.create("https://s.example/r"), null);
+        assertEquals("/linkset/3/up/0/href", ls.upPointer(), "past a context of the resource without an up link");
+        assertEquals("/a/", ls.upHref());
+        assertEquals("/r", ls.anchor());
+    }
+
+    @Test
+    void aMoveTestsTheAnchorOfTheContextItPatches() {
+        server.userDefinedLinks = true;   // the resource's own context is the second
+        server.allowMoves(false, true);
+        server.putFile("/alice/a/x.txt", "x");
+        server.mkdir("/alice/b/");
+
+        assertEquals("/b/x.txt", client.move("/a/x.txt", false, "/b").path());
+        assertEquals("/alice/a/x.txt", server.memberNamed("/alice/b/", "x.txt"), "moved, not copied");
+        assertEquals(0, server.count("POST") + server.count("DELETE") + server.count("PUT"));
+        String anchor = server.base().resolve("a/x.txt").toString();
+        assertTrue(server.lastLinksetPatch.startsWith("[{\"op\":\"test\",\"path\":\"/linkset/1/anchor\",\"value\":\""
+                + anchor + "\"},{\"op\":\"test\",\"path\":\"/linkset/1/up/0/href\""), server.lastLinksetPatch);
+    }
+
+    @Test
+    void aReIdentifiedResourceIsFoundAmongUserDefinedLinkContexts() {
+        server.userDefinedLinks = true;
+        server.allowMoves(true, false);
+        server.putFile("/alice/d/f.txt", "f");
+        server.mkdir("/alice/e/");
+
+        assertEquals("/e/d", client.move("/d", true, "/e").path());
+        assertFalse(server.exists("/alice/d/"));
+        assertEquals("f", new String(client.readAll("/e/d/f.txt"), UTF_8));
     }
 
     // ------------------------------------------------------------------ retries and errors

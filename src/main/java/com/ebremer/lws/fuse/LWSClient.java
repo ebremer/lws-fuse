@@ -976,8 +976,18 @@ public final class LWSClient {
 
     // ------------------------------------------------------------------ moving
 
-    /** A resource's linkset: where it is, its ETag, and the JSON Pointer to (and value of) the target of its {@code up} link. */
-    record Linkset(URI uri, String etag, String upPointer, String upHref) {}
+    /**
+     * A resource's linkset: where it is, its ETag, the JSON Pointer to (and value of) the target of
+     * its {@code up} link, and the {@code anchor} of the link context holding it, as written
+     * ({@code null} in an earlier-draft linkset whose only context has none).
+     */
+    record Linkset(URI uri, String etag, String upPointer, String upHref, String anchor) {
+
+        /** The JSON Pointer to the {@code anchor} of the link context holding the {@code up} link. */
+        String anchorPointer() {
+            return upPointer.substring(0, upPointer.indexOf("/up/")) + "/anchor";
+        }
+    }
 
     /**
      * Whether the storage lets clients move a resource of this kind into another container: its
@@ -992,8 +1002,11 @@ public final class LWSClient {
     /**
      * Move the resource at {@code path} into the container at {@code destination}, under the same
      * name, by changing its {@code up} link (LWS core, Moving Resources). Its linkset is read and
-     * patched with a JSON Patch ({@code application/json-patch+json}) that tests the {@code up}
-     * target read and replaces it with the destination, conditional on the linkset's ETag. The
+     * patched with a JSON Patch ({@code application/json-patch+json}) that tests the link
+     * context's {@code anchor} and the {@code up} target read, and replaces that target with the
+     * destination, conditional on the linkset's ETag. The {@code test}s matter because the patch
+     * addresses the link by position: a linkset may hold other link contexts, which clients add
+     * and remove (LWS core, User-defined links). The
      * server moves it atomically, a container with everything in it, keeping its content and other
      * links, and its URI unless the server does not preserve identifiers, in which case the
      * response gives the new one. Call it only when {@link #canMove} says so.
@@ -1017,7 +1030,11 @@ public final class LWSClient {
             if (attempt > 1 && sameResource(dest, resolveOrNull(ls.uri(), ls.upHref()))) {
                 return moved(path, container, destination, uri);   // the earlier PATCH did apply
             }
-            String patch = Json.createArrayBuilder()
+            var ops = Json.createArrayBuilder();
+            if (ls.anchor() != null) {   // the context it read is still where the pointers lead
+                ops.add(Json.createObjectBuilder().add("op", "test").add("path", ls.anchorPointer()).add("value", ls.anchor()));
+            }
+            String patch = ops
                     .add(Json.createObjectBuilder().add("op", "test").add("path", ls.upPointer()).add("value", ls.upHref()))
                     .add(Json.createObjectBuilder().add("op", "replace").add("path", ls.upPointer()).add("value", dest.toString()))
                     .build().toString();
@@ -1087,9 +1104,12 @@ public final class LWSClient {
 
     /**
      * Find the {@code up} link of {@code resource} in a linkset document (RFC 9264): the first
-     * target with an {@code href} in the link context anchored at the resource (anchors resolve
-     * against the linkset's URI), or in the only context if it has no anchor. JSON Patch addresses
-     * it by position, which the linkset's ETag and a {@code test} op keep valid.
+     * target with an {@code href} in a link context anchored at the resource itself (anchors
+     * resolve against the linkset's URI; a fragment of the resource is another resource), or in
+     * the only context if it has no anchor (earlier drafts; since 14 December 2026 every context
+     * has one). Other contexts hold user-defined links about other resources, and are skipped.
+     * JSON Patch addresses the link by position, which the linkset's ETag and {@code test} ops
+     * keep valid.
      */
     static Linkset parseLinkset(byte[] body, URI linksetUri, URI resource, String etag) {
         JsonValue doc;
@@ -1107,18 +1127,16 @@ public final class LWSClient {
             }
             JsonValue anchor = ctx.get("anchor");
             boolean describes = anchor == null ? contexts.size() == 1
-                    : anchor instanceof JsonString a && sameResource(resource, resolveOrNull(linksetUri, a.getString()));
-            if (!describes) {
+                    : anchor instanceof JsonString a && Links.isResource(resolveOrNull(linksetUri, a.getString()), resource);
+            if (!describes || !(ctx.get("up") instanceof JsonArray up)) {
                 continue;
             }
-            if (ctx.get("up") instanceof JsonArray up) {
-                for (int j = 0; j < up.size(); j++) {
-                    if (up.get(j) instanceof JsonObject target && target.get("href") instanceof JsonString href) {
-                        return new Linkset(linksetUri, etag, "/linkset/" + i + "/up/" + j + "/href", href.getString());
-                    }
+            for (int j = 0; j < up.size(); j++) {
+                if (up.get(j) instanceof JsonObject target && target.get("href") instanceof JsonString href) {
+                    return new Linkset(linksetUri, etag, "/linkset/" + i + "/up/" + j + "/href", href.getString(),
+                            anchor instanceof JsonString a ? a.getString() : null);
                 }
             }
-            return null;
         }
         return null;
     }
