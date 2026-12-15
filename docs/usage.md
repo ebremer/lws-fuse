@@ -14,9 +14,9 @@ client**: it speaks only HTTP and the W3C Linked Web Storage protocol and vocabu
 (`https://www.w3.org/ns/lws#`), over `java.net.http`, and carries no Solid-specific code and no
 LDP (LWS defines its own containment model). It follows the
 [LWS 1.0 core protocol](https://w3c.github.io/lws-protocol/lws10-core/) as of w3c/lws-protocol
-`dee55cc` (2026-12-14), and keeps working with servers that implement earlier drafts.
+`c7e94f0` (2026-12-15), and keeps working with servers that implement earlier drafts.
 
-Access follows LWS authorization: the storage names an authorization server, where the client
+Access follows LWS authorization: the server names an authorization server, where the client
 exchanges an authentication credential (an OpenID Connect ID token, a self-issued
 controlled-identifier JWT, or a SAML assertion) for an access token. All of it is standard
 OAuth 2.0 / OpenID Connect, never Solid-OIDC. See [Authentication](#authentication).
@@ -205,32 +205,45 @@ java --enable-native-access=ALL-UNNAMED -cp "target/classes;$(Get-Content target
 
 **How LWS authorization works.** A storage does not accept your identity credential directly.
 1. A request without a token is answered `401` with a challenge,
-   `WWW-Authenticate: Bearer resource_metadata="<URL>"`, which points at the requested resource's
-   OAuth 2.0 protected resource metadata (RFC 9728), and with a `Link` to the storage the resource
-   is in (`rel="https://www.w3.org/ns/lws#storage"`).
+   `WWW-Authenticate: Bearer realm="<URI>", resource_metadata="<URL>"`. The realm URI names the
+   protection space the resource belongs to, and becomes the access token's audience. The
+   metadata URL points at the requested resource's OAuth 2.0 protected resource metadata
+   (RFC 9728).
 2. Before sending your credential anywhere, the client checks what the `401` said against the URL
-   it requested: the metadata URL must be on the same origin; the metadata's `resource` must be
-   that URL; and the storage's description (read once per storage) must name a `StorageRoot` on
-   the same origin. Otherwise a malicious server could obtain a token for another storage and
-   replay it. A challenge that fails a check is not acted on. If there are several, the first that
-   passes is used.
+   it requested: the metadata URL must be on the same origin, and the metadata's `resource` must be
+   that URL. A challenge that fails a check, or whose realm is not an absolute URI, is not acted
+   on. If there are several, the first that passes is used.
 3. Of the authorization servers the metadata lists, the client uses the first it accepts, and reads
    that server's metadata from `/.well-known/lws-configuration`. Its `issuer` must match.
 4. It exchanges an **authentication credential** at that server's token endpoint
-   (RFC 8693 token exchange, with `resource` = the storage, which becomes the token's audience).
-   The credential is the one your chosen suite defines: an OpenID Connect **ID token**, a
+   (RFC 8693 token exchange, with `resource` = the requested URL, which the server maps to its
+   realm). The credential is the one your chosen suite defines: an OpenID Connect **ID token**, a
    **self-issued JWT** (controlled identifier, including a `did:key` subject), or a
    **SAML assertion**. If the server's `subject_token_types_supported` leaves out that kind of
    credential, none is sent.
-5. It sends the resulting access token as `Authorization: Bearer` on that origin, to URLs within
-   the storage or its root, and to any other URL whose `401` led to that storage. It exchanges
-   again shortly before the token expires or when the storage rejects it. A token refused within
-   seconds of being issued means "not permitted", so it is not replaced. A token of another type
-   than `Bearer` is not used.
+5. The access token is a JWT. The client reads its `aud` (it cannot verify the signature, which
+   is the server's job) and uses the token only if that audience includes the realm URI.
+   Otherwise a malicious server could name another server's realm, and replay the token it was
+   sent. An `iss` other than the authorization server's is logged as a warning.
+6. It sends the token as `Authorization: Bearer` on that origin, to URLs within the realm URI,
+   and to any other URL whose `401` named that realm. A realm that contains no URLs, such as a
+   URN, costs one refused request for each URL first used. It exchanges again shortly before the
+   token expires or when the server rejects it. A token refused within seconds of being issued
+   means "not permitted", so it is not replaced. A token of another type than `Bearer` is not
+   used.
 
 Authorization servers are only contacted over `https` (or `http` on a loopback address). To accept
 only one, set `-Dlws.authServer=<URI>`. Metadata and storage descriptions are read without
 credentials and without following redirects.
+
+Servers following the drafts from 2026-10-23 to 2026-12-14 send no realm. Their `401` has a
+`Link` to the storage the resource is in (`rel="https://www.w3.org/ns/lws#storage"`) instead.
+- **Their flow.** The storage's description, read once per storage, must name a `StorageRoot` on
+  the requested origin. The token is exchanged with `resource` = the storage. It is sent within
+  the storage or its root, and to URLs whose `401` led to it.
+- **Their authorization servers take only the storage as the `resource`.** If one refuses the
+  requested URL with `invalid_target` and the `401` links a storage, the client asks again for
+  the storage, with the same checks, and keeps doing so on that origin.
 
 Servers following the drafts up to 2026-10-05 send `Bearer as_uri="<authorization server>",
 realm="<storage>"` instead. The client still follows that challenge: the request must lie within
@@ -667,7 +680,7 @@ The `com.ebremer.lws.fuse.auth` sub-package (standard OAuth 2.0 / OIDC, no Solid
 | Class | Responsibility |
 |-------|----------------|
 | `AuthProvider` | The seam: decorates each request with credentials and sees every response (and each `401`); `anonymous()` and `bearer(token)` factories. |
-| `LwsAuthProvider` | LWS authorization: follows the `401` challenge (`resource_metadata`, RFC 9728) and checks it against the request, reads the authorization server's `lws-configuration`, exchanges a credential for an access token (RFC 8693), keeps one per storage; follows the earlier `as_uri`/`realm` challenge, and presents credentials directly to still earlier servers. |
+| `LwsAuthProvider` | LWS authorization: follows the `401` challenge (`realm` and `resource_metadata`, RFC 9728) and checks it against the request, reads the authorization server's `lws-configuration`, exchanges a credential for an access token (RFC 8693) whose audience must include the realm, keeps one per realm; follows the storage of the drafts up to 2026-12-14 and the earlier `as_uri`/`realm` challenge, and presents credentials directly to still earlier servers. |
 | `CredentialSource` | An authentication suite's credential (ID token, self-issued JWT, SAML assertion) with its RFC 8693 token type. |
 | `Challenges` | Parses `WWW-Authenticate` challenges. |
 | `AuthException` | No credential could be obtained; the client reports it as `EACCES`. |
@@ -733,7 +746,7 @@ records everything reachable.
 
 The LWS [core protocol](https://w3c.github.io/lws-protocol/lws10-core/),
 [vocabulary](https://w3c.github.io/lws-protocol/lws10-vocab/) and authentication suites are W3C
-drafts that still change. This client follows w3c/lws-protocol `dee55cc` (2026-12-14: the core,
+drafts that still change. This client follows w3c/lws-protocol `c7e94f0` (2026-12-15: the core,
 the [LWS OAuth Profile](https://w3c.github.io/lws-protocol/lws10-oauth/) and the authentication
 suites):
 - Containers are listed as JSON-LD in the LWS profile, `application/ld+json; profile="https://www.w3.org/ns/lws/v1"`:
@@ -756,9 +769,12 @@ suites):
   fallback (a forbidden listing, a `POST` reply without `Location`, earlier-draft `PUT` creation).
 - `ETag`s are only required on `GET` and `HEAD` responses, so the client reads one with `HEAD`
   after a write whose response has none, and keeps its saves conditional.
-- Access tokens come from the LWS authorization flow: the `401`'s `resource_metadata` and storage
-  link, checked against the request (the specification's "Discovery Validation by a Client"),
-  then `lws-configuration`, then a token exchange for the storage. The OpenID,
+- Access tokens come from the LWS authorization flow. The `401`'s `resource_metadata` is checked
+  against the request (the specification's "Discovery Validation by a Client"). Then come
+  `lws-configuration` and a token exchange for the requested URI. The token is used only if its
+  `aud` includes the `401`'s realm. Since 2026-12-15 the OAuth profile no longer depends on the
+  core: it names a realm, not a storage. The drafts from 2026-10-23 named the storage, and the
+  client still follows those. The OpenID,
   controlled-identifier and SAML suites supply the credentials. Where drafts have spelled
   something two ways, both are accepted: `id_token` (now also in the specification's example) and
   `id-token` token types, and `"https"` (now the specification's form) and `"https:"` identifier
