@@ -28,8 +28,8 @@ import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 /**
- * An in-memory LWS server for tests and manual mounts, following the LWS 1.0 core protocol
- * (w3c/lws-protocol, 2026-12-14):
+ * An in-memory LWS server for tests and manual mounts, following the LWS 1.0 core protocol and
+ * the LWS OAuth Profile (w3c/lws-protocol, 2026-12-15):
  * <ul>
  *   <li>a container is listed as JSON-LD in the LWS profile
  *       ({@code application/ld+json; profile="https://www.w3.org/ns/lws/v1"}: {@code id}, {@code type},
@@ -52,9 +52,10 @@ import java.util.regex.Pattern;
  *       resource. With {@link #exposedMetadata}, the description has an {@code ExposedMetadata}
  *       capability and listings carry properties from each member's description;</li>
  *   <li>with {@link #requiredToken} set, requests without that bearer token get {@code 401} with an
- *       LWS challenge ({@code resource_metadata}, or {@code as_uri} and {@code realm} with
- *       {@link #asUriChallenge}) and a storage link; protected resource metadata is served under
- *       {@code /.well-known/oauth-protected-resource}.</li>
+ *       LWS challenge and a storage link: {@code realm} (the {@link #realm()}) and
+ *       {@code resource_metadata}; {@code resource_metadata} alone with {@link #storageChallenge};
+ *       or {@code as_uri} and {@code realm} with {@link #asUriChallenge}. Protected resource
+ *       metadata is served under {@code /.well-known/oauth-protected-resource}.</li>
  * </ul>
  * Membership is tracked explicitly (parent links), so with {@link #flatIds} the URIs of created
  * resources do not mirror the hierarchy. {@link #legacy} switches to an earlier draft: no
@@ -136,13 +137,23 @@ public final class MockLwsServer implements AutoCloseable {
     public volatile boolean minimalListing;
     /** Support recursive DELETE ({@code Depth: infinity}). */
     public volatile boolean recursiveDelete = true;
-    /** When set, every request must carry {@code Authorization: Bearer <requiredToken>}. */
+    /**
+     * When set, every request must carry {@code Authorization: Bearer <requiredToken>}, or a JWT
+     * access token whose {@code jti} is {@code requiredToken} (its {@code aud} is not checked).
+     */
     public volatile String requiredToken;
+    /** Every bearer token presented, in order. */
+    public final List<String> presentedTokens = new CopyOnWriteArrayList<>();
+    /**
+     * Challenge as the drafts from 2026-10-23 to 2026-12-14 did: {@code resource_metadata} and a
+     * storage link, without the {@code realm} the drafts of 2026-12-15 add.
+     */
+    public volatile boolean storageChallenge;
     /** The authorization server named in 401 challenges; without one, the challenge is a bare {@code Bearer}. */
     public volatile URI authorizationServer;
     /** Challenge as the drafts up to 2026-10-05 did: {@code as_uri} and {@code realm}, not {@code resource_metadata}. */
     public volatile boolean asUriChallenge;
-    /** The realm named in {@link #asUriChallenge} challenges; {@link #base()} when null. */
+    /** The realm named in challenges; {@link #base()} when null. */
     public volatile URI realm;
     /** The {@code resource_metadata} URL named in 401 challenges; the request's own when null. */
     public volatile String resourceMetadataUrl;
@@ -344,7 +355,11 @@ public final class MockLwsServer implements AutoCloseable {
                 return;
             }
             String token = requiredToken;
-            if (token != null && !("Bearer " + token).equals(ex.getRequestHeaders().getFirst("Authorization"))) {
+            String authorization = ex.getRequestHeaders().getFirst("Authorization");
+            if (authorization != null && authorization.startsWith("Bearer ")) {
+                presentedTokens.add(authorization.substring("Bearer ".length()));
+            }
+            if (token != null && !accepted(authorization, token)) {
                 URI as = authorizationServer;
                 String storage = storageLinkOn401 != null ? storageLinkOn401 : storageDescription().toString();
                 if (!storage.isEmpty()) {
@@ -352,8 +367,9 @@ public final class MockLwsServer implements AutoCloseable {
                 }
                 String error = ex.getRequestHeaders().getFirst("Authorization") != null ? ", error=\"invalid_token\"" : "";
                 String challenge = as == null ? "Bearer"
-                        : asUriChallenge ? "Bearer as_uri=\"" + as + "\", realm=\"" + (realm != null ? realm : base()) + "\"" + error
-                        : "Bearer resource_metadata=\"" + (resourceMetadataUrl != null ? resourceMetadataUrl
+                        : asUriChallenge ? "Bearer as_uri=\"" + as + "\", realm=\"" + realm() + "\"" + error
+                        : "Bearer " + (storageChallenge ? "" : "realm=\"" + realm() + "\", ")
+                                + "resource_metadata=\"" + (resourceMetadataUrl != null ? resourceMetadataUrl
                                 : origin() + RESOURCE_METADATA + path + (query != null ? "?" + query : "")) + "\"" + error;
                 ex.getResponseHeaders().set("WWW-Authenticate",
                         extraChallenge != null ? extraChallenge + ", " + challenge : challenge);
@@ -374,6 +390,28 @@ public final class MockLwsServer implements AutoCloseable {
             }
         } finally {
             ex.close();
+        }
+    }
+
+    /** The realm URI named in challenges: {@link #realm}, else {@link #base()}. */
+    public URI realm() {
+        URI r = realm;
+        return r != null ? r : base();
+    }
+
+    /** Whether {@code Authorization} carries {@code token}, or a JWT whose {@code jti} it is. */
+    private static boolean accepted(String authorization, String token) {
+        if (authorization == null || !authorization.startsWith("Bearer ")) {
+            return false;
+        }
+        String presented = authorization.substring("Bearer ".length());
+        if (presented.equals(token)) {
+            return true;
+        }
+        try {
+            return token.equals(com.nimbusds.jwt.JWTParser.parse(presented).getJWTClaimsSet().getJWTID());
+        } catch (java.text.ParseException notAJwt) {
+            return false;
         }
     }
 

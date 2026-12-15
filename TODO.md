@@ -760,6 +760,9 @@ The rest is editorial (#264, #265, #268–#273, #275) or implementation reports 
   - The metadata example now says `id_token` (C-21 still accepts `id-token`).
   - Vocabulary: `MoveResource`, `appliesTo` and `preservesIdentifier` in `com.ebremer.ns.LWS`.
   - `Links` is public, for the auth package.
+  - *Since `c7e94f0` (2026-12-15):* the storage link, its description check, `resource` = the
+    storage and the storage/root scopes apply only to servers of the drafts up to 2026-12-14; see
+    C-44 and C-45.
 - [ ] **C-31 DPoP-bound access tokens.** Protected resource metadata may set
   `dpop_bound_access_tokens_required` (Security Considerations: sender-constrained tokens). The
   client only obtains `Bearer` tokens by token exchange, and logs a warning for such a storage.
@@ -878,6 +881,66 @@ The rest is an implementation report (#327).
   - Spec text: the description relation is spelled `decribedBy` (the registered relation is
     `describedby`), and Update Resource's example still puts a `describedby` link to a schema in
     a linkset, where that relation is now read-only and server-managed. The client uses neither.
+
+### Update to w3c/lws-protocol `c7e94f0` (2026-12-15)
+
+Spec changes after `dee55cc` that concern the client:
+- The LWS OAuth Profile no longer depends on the core (#325, `44b0657`).
+  - **The challenge.** A conforming 401 challenge carries `realm` next to `resource_metadata`:
+    an absolute URI naming the protection space of the requested resource (the realm URI). It
+    no longer comes with a storage `Link`.
+  - **The token request.** The client sends `resource` = the requested URI (RFC 8707). The
+    authorization server maps it to its realm, refuses a resource outside its realms with
+    `invalid_target`, and puts the realm URI in the access token's `aud`.
+  - **Discovery validation.** It drops the storage-root check, and adds one after the exchange:
+    the client MUST NOT present an access token whose `aud` leaves out the realm URI.
+  - "Storage server" became "resource server".
+- The ODRL access profile was restructured (#324, `c7e94f0`): `AccessProfile`, `AccessPolicy` and
+  the ODRL terms left the LWS vocabulary. The client never used them (C-11).
+- [x] **C-44 Realms.** `LwsAuthProvider` follows a `resource_metadata` challenge that has a realm:
+  - it checks the metadata URL's origin and the metadata's `resource`, as before, and refuses a
+    realm that is not an absolute URI;
+  - it exchanges with `resource` = the requested URI, and reads the access token (a JWT, RFC 9068;
+    the signature is the server's to verify) before using it. A token that is not a JWT, or whose
+    `aud` leaves out the realm (compared as strings, RFC 7519 §2), is not presented. An `iss`
+    other than the authorization server's is only warned about, because only the flow diagram
+    checks it;
+  - it keeps one token per realm, sent on the requested origin within the realm URI and to URIs
+    whose 401 named the realm. A realm on no origin (a URN) is allowed, since the profile no longer
+    requires the realm to contain the request.
+- [x] **C-45 Servers of the drafts up to 2026-12-14.** A `resource_metadata` challenge without a
+  realm is followed through its storage link, as in C-27: the description is checked and
+  `resource` = the storage. A challenge with a realm whose authorization server refuses the
+  requested URI with `invalid_target` is followed through its storage link too, if it has one,
+  with the same checks. That origin's later challenges go straight to the storage.
+  `../lws-server` at `dee55cc` takes this path: its 401 already carries `realm` (its storage IRI,
+  from `lws.oauth.legacy-challenge`), and its token endpoint takes only the storage as `resource`.
+- [x] **C-46 Tests.** The mock storage sends `realm` (the root unless `realm` is set; none under
+  `storageChallenge`) and accepts a JWT access token by its `jti`. The tests' authorization server
+  issues RFC 9068 tokens for the realm, or for the storage when a client names it. New
+  `LwsAuthProviderTest` cases:
+  - the audience must include the realm;
+  - a non-JWT token is not presented;
+  - a relative realm is refused;
+  - no storage link is needed;
+  - a URN realm works;
+  - the `invalid_target` fallback, remembered;
+  - no fallback without a storage link, or for another error;
+  - the storage challenge of the earlier drafts.
+
+  The tests that relied on the storage now set `storageChallenge`.
+  - *Verified:* 238 tests pass, 9 of them new, with Windows Maven and WinFsp.
+  - *Mutation check:* each of seven mutations fails at least one test. The mutations: no audience
+    check, `resource` = the realm, no fallback, the fallback not remembered, a relative realm
+    accepted, the storage preferred whenever linked, and a fallback after any refusal.
+  - *Live:* not run against `../lws-server`.
+- [ ] **C-47 Open points.**
+  - A realm URI that contains none of the server's URIs (a URN, or a path elsewhere) scopes
+    nothing. Each URI first used then costs a refused request and a metadata read, and up to 4096
+    URIs are remembered. Sending the token below the path of the first refused request, as RFC
+    7617 §2.2 lets Basic clients do, would avoid that, but would send the token more widely.
+  - The spec does not say whether a client may reuse a realm's token for another URI on the same
+    origin without a 401 naming that realm. The client does so within the realm URI.
 
 ## P3 — Docs and small cleanups
 

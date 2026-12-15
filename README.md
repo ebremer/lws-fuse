@@ -14,7 +14,7 @@ framework**.
 
 Mount an LWS storage (or any container in it) as a drive letter (Windows) or directory
 (Linux/macOS) and use it like any folder. The client follows the
-[LWS 1.0 core protocol](https://w3c.github.io/lws-protocol/lws10-core/) as of 2026-12-14 and keeps
+[LWS 1.0 core protocol](https://w3c.github.io/lws-protocol/lws10-core/) as of 2026-12-15 and keeps
 working with servers that implement earlier drafts. Filesystem operations map onto LWS requests:
 
 | Filesystem | LWS |
@@ -30,7 +30,7 @@ working with servers that implement earlier drafts. Filesystem operations map on
 | `mv` into another folder | `PATCH` the resource's linkset to change its `up` link, where the storage allows moves (one atomic request; URI and metadata kept) |
 | other `mv` | copy to the new name, then `DELETE` the old (LWS has no rename) |
 
-Access follows **LWS authorization**: the storage names an authorization server, where the client
+Access follows **LWS authorization**: the server names an authorization server, where the client
 exchanges an authentication credential (an OpenID Connect ID token from a **browser login**, a
 self-issued controlled-identifier JWT, or a SAML assertion) for an access token.
 
@@ -62,19 +62,22 @@ if missing.
 ## Authentication
 
 **How LWS authorization works.**
-1. A request without a token gets `401` with `WWW-Authenticate: Bearer resource_metadata="…"`
-   (OAuth 2.0 protected resource metadata, RFC 9728) and a `Link` to the storage.
-2. The client checks the metadata and the storage's description against the URL it requested
-   (same origin, same resource), so a server cannot have it fetch a token for another storage.
+1. A request without a token gets `401` with `WWW-Authenticate: Bearer realm="…",
+   resource_metadata="…"`. The realm is a URI naming the protection space the resource belongs to.
+   The metadata is the requested resource's OAuth 2.0 protected resource metadata (RFC 9728).
+2. The client checks the metadata against the URL it requested (same origin, same resource).
 3. It reads the named authorization server's `/.well-known/lws-configuration`.
 4. It exchanges its authentication credential there for an access token (RFC 8693 token exchange,
-   `resource` = the storage).
-5. It sends the token as `Authorization: Bearer` within the storage, renewing it before it expires.
+   `resource` = the requested URL). It uses the token only if the token's audience includes the
+   realm, so a server cannot have it fetch a token for another server and replay it.
+5. It sends the token as `Authorization: Bearer` within the realm, renewing it before it expires.
 
-Servers that implement the drafts up to 2026-10-05 (a `Bearer as_uri="…", realm="…"` challenge)
-are still followed. Servers that implement still earlier drafts (neither challenge) receive a
-credential directly instead: the self-issued JWT or SAML assertion, or the OpenID provider's
-access token.
+Servers of earlier drafts are still followed:
+- **2026-10-23 to 2026-12-14.** The 401 has no realm and a `Link` to the storage instead. The
+  storage's description is checked, and the token is for the storage.
+- **Up to 2026-10-05.** A `Bearer as_uri="…", realm="…"` challenge.
+- **Still earlier (neither challenge).** These servers receive a credential directly: the
+  self-issued JWT or SAML assertion, or the OpenID provider's access token.
 
 Pick a credential via `-Dlws.*` properties — all standard OAuth 2.0 / OpenID Connect or W3C
 controlled identifiers, with no Solid-specific code:

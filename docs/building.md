@@ -102,8 +102,10 @@ LWS authorization server. The rest are plain unit tests. They cover:
   error-kind mapping, and credential failures; `Link` headers about other resources (by their
   `anchor`) and properties a storage exposes from descriptions, both ignored;
 - path → URI mapping: percent-encoding, and paths that must never escape the mounted container;
-- LWS authorization: the `401` challenge (several challenges; protected resource metadata and the
-  storage description checked against the request; the earlier `as_uri`/`realm` challenge and
+- LWS authorization: the `401` challenge (several challenges; protected resource metadata checked
+  against the request; the realm, the token request for the requested URI, and the access token's
+  audience checked against the realm; the storage of the drafts up to 2026-12-14, with its
+  description checked, also after an `invalid_target`; the earlier `as_uri`/`realm` challenge and
   realm containment, and no downgrade to it), authorization-server metadata and the credential types it accepts, token exchange and renewal, non-`Bearer`
   tokens refused, no direct credential for a server that speaks LWS authorization, and the
   credential of each suite (ID token, self-issued JWT, SAML);

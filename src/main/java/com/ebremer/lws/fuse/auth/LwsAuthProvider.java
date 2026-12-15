@@ -4,6 +4,7 @@ import com.ebremer.lws.fuse.LWSException;
 import com.ebremer.lws.fuse.Links;
 import com.ebremer.lws.fuse.StorageDescription;
 import com.ebremer.ns.LWS;
+import com.nimbusds.jwt.JWTClaimsSet;
 import com.nimbusds.jwt.JWTParser;
 import jakarta.json.Json;
 import jakarta.json.JsonArray;
@@ -17,6 +18,7 @@ import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
+import java.text.ParseException;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
@@ -33,40 +35,53 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 /**
- * The LWS authorization client (LWS core, Authorization): obtains access tokens for a storage by
- * exchanging an authentication credential at an authorization server the storage names.
+ * The LWS authorization client (LWS OAuth Profile, Authorization): obtains access tokens for a
+ * resource server by exchanging an authentication credential at an authorization server it names.
  * <ol>
  *   <li>A request without a token draws a {@code 401} whose {@code WWW-Authenticate: Bearer}
  *       challenge carries {@code resource_metadata}, the URL of the requested resource's OAuth 2.0
- *       protected resource metadata (RFC 9728), and whose {@code Link} names the storage
- *       ({@code rel="https://www.w3.org/ns/lws#storage"}).</li>
+ *       protected resource metadata (RFC 9728), and {@code realm}, the realm URI: the protection
+ *       space the resource belongs to, which is the access token's audience.</li>
  *   <li>Before a credential goes anywhere, what the {@code 401} told is checked against the
- *       requested URI (LWS core, Discovery Validation by a Client): the metadata URL is on the
- *       requested origin; the metadata's {@code resource} is the requested URI; and the
- *       {@code StorageRoot} of the storage's description (read once per storage) is on the
- *       requested origin. A challenge that fails a check is not acted on.</li>
+ *       requested URI (Discovery Validation by a Client): the metadata URL is on the requested
+ *       origin, and the metadata's {@code resource} is the requested URI. A challenge that fails a
+ *       check is not acted on.</li>
  *   <li>The first acceptable server among the metadata's {@code authorization_servers} is used;
  *       its metadata is read from {@code /.well-known/lws-configuration} (RFC 8414), and its
  *       {@code issuer} must match.</li>
  *   <li>A credential from the {@link CredentialSource} (an OpenID ID token, a self-issued CID JWT,
  *       a SAML assertion), addressed to that issuer, is exchanged at its token endpoint (RFC 8693:
  *       {@code grant_type=urn:ietf:params:oauth:grant-type:token-exchange}, {@code resource=}the
- *       storage, which becomes the token's audience). A credential type the server's
+ *       requested URI, which the server maps to its realm). A credential type the server's
  *       {@code subject_token_types_supported} leaves out is not sent.</li>
- *   <li>The {@code Bearer} access token is sent as {@code Authorization: Bearer} on the
- *       requested origin to URIs within the storage's URI or its root, and to URIs whose
- *       {@code 401} led to it; it is exchanged again shortly before it expires or when the
- *       storage rejects it.</li>
+ *   <li>The access token, a JWT (RFC 9068), is used only if its {@code aud} includes the realm
+ *       URI of the {@code 401}.</li>
+ *   <li>It is sent as {@code Authorization: Bearer} on the requested origin to URIs within the
+ *       realm URI, and to URIs whose {@code 401} named that realm; it is exchanged again shortly
+ *       before it expires or when the resource server rejects it.</li>
  * </ol>
- * One token is kept per storage. A token the storage rejects within seconds of being issued is
- * not replaced (that means "not permitted", not "expired").
+ * One token is kept per realm. A token the server rejects within seconds of being issued is not
+ * replaced (that means "not permitted", not "expired").
  *
- * <p>The challenge of the drafts up to 2026-10-05, {@code Bearer as_uri="…", realm="…"}, is still
- * followed when no challenge has {@code resource_metadata} and the origin has never sent one: the
- * request must lie within the realm, which is then both the token's audience and its only scope.
- * Servers following still earlier drafts send neither; for them, the {@code fallback} provider (if
- * any) presents its credential directly. That is decided per origin, and never for an origin that
- * has sent an LWS challenge.
+ * <p>Servers of earlier drafts are still followed, each way decided per origin:
+ * <ul>
+ *   <li>The drafts from 2026-10-23 to 2026-12-14 named the storage instead of a realm: a
+ *       {@code resource_metadata} challenge with a {@code Link} to the storage
+ *       ({@code rel="https://www.w3.org/ns/lws#storage"}) and no {@code realm}. The storage's
+ *       description (read once per storage) must name a {@code StorageRoot} on the requested
+ *       origin; the token is exchanged with {@code resource=}the storage, kept per storage, and sent
+ *       within the storage's URI or its root. The same goes for a {@code 401} with a realm whose
+ *       authorization server refuses the requested URI as the resource ({@code invalid_target}), as
+ *       those drafts' servers do, if it links a storage; that origin's later challenges go the same
+ *       way.</li>
+ *   <li>The challenge of the drafts up to 2026-10-05, {@code Bearer as_uri="…", realm="…"}, is
+ *       followed when no challenge has {@code resource_metadata} and the origin has never sent one:
+ *       the request must lie within the realm, which is then both the token's audience and its
+ *       only scope.</li>
+ *   <li>Servers following still earlier drafts send neither; for them, the {@code fallback}
+ *       provider (if any) presents its credential directly, never on an origin that has sent an
+ *       LWS challenge.</li>
+ * </ul>
  *
  * <p>An authorization server is only contacted over {@code https} (or {@code http} on a loopback
  * address); {@code pinnedAuthorizationServer}, when set, is the only one accepted. Metadata and
@@ -87,10 +102,20 @@ public final class LwsAuthProvider implements AuthProvider {
     private static final int MAX_DISCOVERED = 4096;
 
     /**
-     * Where a challenge leads: the authorization server, the token's audience (the storage, or an
-     * earlier draft's realm), the origin the token may be sent to, and the URIs it is sent ahead to.
+     * Where a challenge leads: the authorization server; the {@code resource} to name in the token
+     * request; the realm URI the token's {@code aud} must include ({@code null} for earlier drafts,
+     * which asked no such check); the key its token is kept under (the realm, or an earlier
+     * draft's storage or realm); the origin the token may be sent to, and the URIs it is sent
+     * ahead to.
      */
-    private record Target(URI authorizationServer, URI audience, String origin, List<URI> scopes) {}
+    private record Target(URI authorizationServer, String resource, String realm, String key, String origin, List<URI> scopes) {}
+
+    /** The authorization server refused the requested URI as the {@code resource} ({@code invalid_target}). */
+    private static final class ResourceRefused extends AuthException {
+        ResourceRefused(String message, Throwable cause) {
+            super(message, cause);
+        }
+    }
 
     /** An access token for one audience. */
     private record Grant(Target target, String accessToken, Instant expiresAt, Instant obtainedAt) {}
@@ -126,6 +151,12 @@ public final class LwsAuthProvider implements AuthProvider {
     private final Set<String> lwsOrigins = ConcurrentHashMap.newKeySet();
     /** Origins that sent a {@code resource_metadata} challenge: their {@code as_uri} challenges are ignored. */
     private final Set<String> resourceMetadataOrigins = ConcurrentHashMap.newKeySet();
+    /**
+     * Origins whose authorization server refused a requested URI as the {@code resource}
+     * ({@code invalid_target}), as those of the drafts up to 2026-12-14 do: their challenges are
+     * followed through the storage they link to.
+     */
+    private final Set<String> storageResourceOrigins = ConcurrentHashMap.newKeySet();
     /** See {@link #MIN_TOKEN_AGE_FOR_RENEWAL}; adjustable for tests. */
     volatile Duration minTokenAgeForRenewal = MIN_TOKEN_AGE_FOR_RENEWAL;
 
@@ -193,13 +224,17 @@ public final class LwsAuthProvider implements AuthProvider {
         lwsOrigins.add(origin);   // this server speaks LWS authorization
         fallbackOrigins.remove(origin);
         Target t = null;
+        Challenges.Challenge chosen = null;
         AuthException refused = null;
         for (Challenges.Challenge c : challenges) {
             if ("insufficient_scope".equals(c.param("error"))) {
                 return false;   // another token would carry the same permissions
             }
             try {
-                t = c.param("resource_metadata") != null ? discover(c, response) : earlierDraftTarget(c, requestUri);
+                t = c.param("resource_metadata") == null ? earlierDraftTarget(c, requestUri)
+                        : discover(c, response, c.param("realm") == null
+                                || (storageResourceOrigins.contains(origin) && storageLink(response) != null));
+                chosen = c;
                 break;
             } catch (AuthException e) {
                 if (refused == null) {
@@ -210,7 +245,27 @@ public final class LwsAuthProvider implements AuthProvider {
         if (t == null) {
             throw refused;
         }
-        String key = t.audience().toString();
+        try {
+            return obtain(t, response);
+        } catch (ResourceRefused e) {
+            if (storageLink(response) == null) {
+                throw e;
+            }
+            // A server of the drafts up to 2026-12-14, which take only the storage as the resource.
+            log.info("{}; asking for a token for the storage the 401 links to, as the drafts up to 2026-12-14 did",
+                    e.getMessage());
+            storageResourceOrigins.add(origin);
+            return obtain(discover(chosen, response, true), response);
+        }
+    }
+
+    /**
+     * Use the token kept for the target's key, or exchange a credential for one: {@code true} if
+     * the request should be retried with it.
+     */
+    private boolean obtain(Target t, HttpResponse<?> response) {
+        URI requestUri = response.request().uri();
+        String key = t.key();
         String sent = bearer(response.request());
         synchronized (lock(key)) {
             if (!contained(t.scopes(), requestUri)) {
@@ -262,7 +317,7 @@ public final class LwsAuthProvider implements AuthProvider {
     }
 
     private Grant renew(Grant stale) {
-        String key = stale.target().audience().toString();
+        String key = stale.target().key();
         synchronized (lock(key)) {
             Grant current = grants.get(key);
             if (current != null && isFresh(current)) {
@@ -278,10 +333,13 @@ public final class LwsAuthProvider implements AuthProvider {
         return locks.computeIfAbsent(audience, a -> new Object());
     }
 
-    /** Exchange a fresh authentication credential for an access token to the target's audience. */
+    /**
+     * Exchange a fresh authentication credential for an access token for the target's
+     * {@code resource}, whose {@code aud} must then include the target's realm, if it has one.
+     */
     private Grant exchange(Target target) {
         URI as = target.authorizationServer();
-        URI audience = target.audience();
+        String audience = target.key();
         try {
             ServerMetadata md = metadata(as);
             // Addressed to the server's issuer identifier, which a self-issued JWT puts in its aud.
@@ -290,7 +348,7 @@ public final class LwsAuthProvider implements AuthProvider {
             checkIdentifierType(md, cred);
             Map<String, String> form = new LinkedHashMap<>();
             form.put("grant_type", TOKEN_EXCHANGE);
-            form.put("resource", audience.toString());
+            form.put("resource", target.resource());
             form.put("subject_token", cred.token());
             form.put("subject_token_type", cred.tokenType());
             AuthorizationCodeFlow.Tokens t = TokenEndpoint.request(http, md.tokenEndpoint(), form, null, null, null, timeout);
@@ -299,12 +357,18 @@ public final class LwsAuthProvider implements AuthProvider {
                 throw new AuthException(as + " issued a " + t.tokenType() + " token for " + audience
                         + "; this client sends Bearer access tokens", null);
             }
+            if (target.realm() != null) {
+                checkAudience(t.accessToken(), target.realm(), md.issuer());
+            }
             Instant now = Instant.now();
             if (warnings.add("obtained:" + audience)) {
                 log.info("Obtained an access token for {} from {}", audience, as);
             }
             return new Grant(target, t.accessToken(), expiry(t, now), now);
         } catch (TokenEndpointException e) {
+            if (target.realm() != null && "invalid_target".equals(e.error())) {
+                throw new ResourceRefused(as + " refused " + target.resource() + " as the resource (invalid_target)", e);
+            }
             throw new AuthException("Token exchange at " + as + " for " + audience + " was refused: " + e.getMessage(), e);
         } catch (IOException e) {
             throw new AuthException("Token exchange at " + as + " for " + audience + " failed: " + e.getMessage(), e);
@@ -328,6 +392,33 @@ public final class LwsAuthProvider implements AuthProvider {
             // fall through
         }
         return now.plus(DEFAULT_LIFETIME);
+    }
+
+    /**
+     * Refuse an access token whose {@code aud} leaves out the realm URI of the {@code 401}: the
+     * client must not present it (Discovery Validation by a Client). Without this check, a server
+     * could name another server's realm, and replay the token the client sent it. The token is a
+     * JWT (RFC 9068), read here without its signature, which only the resource server can verify.
+     * Audiences compare as strings (RFC 7519 §2). An {@code iss} other than the authorization
+     * server's is only warned about; the profile's flow diagram has the client check it, but its
+     * text does not.
+     */
+    private void checkAudience(String accessToken, String realm, URI issuer) {
+        JWTClaimsSet claims;
+        try {
+            claims = JWTParser.parse(accessToken).getJWTClaimsSet();
+        } catch (ParseException | RuntimeException notAJwt) {
+            throw new AuthException(issuer + " issued an access token that is not a JWT, so its audience cannot be "
+                    + "checked against the realm " + realm + "; not presenting it", notAJwt);
+        }
+        List<String> aud = claims.getAudience();
+        if (aud == null || !aud.contains(realm)) {
+            throw new AuthException(issuer + " issued an access token for " + aud + ", which leaves out the realm "
+                    + realm + " the server named; not presenting it", null);
+        }
+        if (claims.getIssuer() != null && !OpenIdDiscovery.sameIssuer(claims.getIssuer(), issuer.toString())) {
+            warnOnce("iss:" + issuer, "An access token from {} names {} as its issuer", issuer, claims.getIssuer());
+        }
     }
 
     /**
@@ -469,21 +560,36 @@ public final class LwsAuthProvider implements AuthProvider {
 
     /**
      * Follow a {@code resource_metadata} challenge, checking what it and the {@code 401} told
-     * against the requested URI before anything is sent anywhere (LWS core, Discovery Validation
-     * by a Client); throws why not.
+     * against the requested URI before anything is sent anywhere (LWS OAuth Profile, Discovery
+     * Validation by a Client); throws why not. The token is for the challenge's realm; or, with
+     * {@code viaStorage} (the drafts from 2026-10-23 to 2026-12-14), for the storage the
+     * {@code 401} links to, whose root must then be on the requested origin.
      */
-    private Target discover(Challenges.Challenge c, HttpResponse<?> response) {
+    private Target discover(Challenges.Challenge c, HttpResponse<?> response, boolean viaStorage) {
         URI requestUri = response.request().uri();
         String origin = origin(requestUri);
         URI metadataUrl = parseUri(requestUri, c.param("resource_metadata"), "resource_metadata");
         if (!origin(metadataUrl).equals(origin)) {
-            throw new AuthException("The storage named protected resource metadata " + metadataUrl + " for "
+            throw new AuthException("The server named protected resource metadata " + metadataUrl + " for "
                     + requestUri + ", which is on another origin; refusing to use it", null);
         }
-        URI storage = Links.first(response.headers(), requestUri, LWS.storage.getURI());
-        if (storage == null) {
-            throw new AuthException("The 401 for " + requestUri + " names no storage (Link rel=\""
-                    + LWS.storage.getURI() + "\"), which the token would be for", null);
+        String realm = null;
+        URI storage = null;
+        if (viaStorage) {
+            storage = storageLink(response);
+            if (storage == null) {
+                throw new AuthException("The 401 for " + requestUri + " names neither a realm nor a storage (Link rel=\""
+                        + LWS.storage.getURI() + "\"), which the token would be for", null);
+            }
+        } else {
+            realm = c.param("realm");
+            try {
+                if (!URI.create(realm).isAbsolute()) {
+                    throw new IllegalArgumentException("not absolute");
+                }
+            } catch (IllegalArgumentException e) {
+                throw new AuthException("The server sent a realm that is not an absolute URI: " + realm, e);
+            }
         }
         try {
             ResourceMetadata prm = resourceMetadata(metadataUrl);
@@ -491,27 +597,32 @@ public final class LwsAuthProvider implements AuthProvider {
                 throw new AuthException("Protected resource metadata " + metadataUrl + " describes " + prm.resource()
                         + ", not " + requestUri + "; refusing to use it", null);
             }
-            URI root = storageRoot(storage);
-            if (!origin(root).equals(origin)) {
-                throw new AuthException("The root " + root + " of storage " + storage + " is not on the origin of "
-                        + requestUri + "; refusing to obtain a token for that storage", null);
-            }
-            if (prm.dpopBoundTokensRequired()) {
-                warnOnce("dpop:" + storage, "Storage {} requires DPoP-bound access tokens, which LWS authorization "
-                        + "in this client does not obtain; its requests will probably be refused", storage);
-            }
             List<URI> scopes = new ArrayList<>();
-            for (URI scope : List.of(storage, root)) {
-                if (origin(scope).equals(origin) && !scopes.contains(scope)) {
-                    scopes.add(scope);   // a token is only ever sent to the requested origin
+            if (viaStorage) {
+                URI root = storageRoot(storage);
+                if (!origin(root).equals(origin)) {
+                    throw new AuthException("The root " + root + " of storage " + storage + " is not on the origin of "
+                            + requestUri + "; refusing to obtain a token for that storage", null);
                 }
+                scopes.add(storage);
+                scopes.add(root);
+            } else {
+                scopes.add(URI.create(realm));
+            }
+            // a token is only ever sent to the requested origin
+            scopes.removeIf(scope -> scope.getHost() == null || !origin(scope).equals(origin));
+            String key = viaStorage ? storage.toString() : realm;
+            if (prm.dpopBoundTokensRequired()) {
+                warnOnce("dpop:" + key, "{} requires DPoP-bound access tokens, which LWS authorization in this "
+                        + "client does not obtain; its requests will probably be refused", key);
             }
             AuthException refused = null;
             for (String named : prm.authorizationServers()) {
                 try {
                     URI as = parseUri(null, named, "authorization server");
                     checkAuthorizationServer(as);
-                    return new Target(as, storage, origin, List.copyOf(scopes));
+                    return new Target(as, viaStorage ? storage.toString() : requestUri.toString(), realm, key, origin,
+                            scopes.stream().distinct().toList());
                 } catch (AuthException e) {
                     if (refused == null) {
                         refused = e;
@@ -525,6 +636,11 @@ public final class LwsAuthProvider implements AuthProvider {
             Thread.currentThread().interrupt();
             throw new AuthException("Interrupted while discovering the authorization server", e);
         }
+    }
+
+    /** The storage a {@code 401} links to ({@code rel="https://www.w3.org/ns/lws#storage"}), or {@code null}. */
+    private static URI storageLink(HttpResponse<?> response) {
+        return Links.first(response.headers(), response.request().uri(), LWS.storage.getURI());
     }
 
     /** The protected resource metadata at {@code url} (not cached: it describes one resource). */
@@ -616,7 +732,7 @@ public final class LwsAuthProvider implements AuthProvider {
                     + ", which does not contain it; refusing to obtain a token for it", null);
         }
         checkAuthorizationServer(as);
-        return new Target(as, realm, origin(requestUri), List.of(realm));
+        return new Target(as, realm.toString(), null, realm.toString(), origin(requestUri), List.of(realm));
     }
 
     private static String origin(URI uri) {
@@ -628,7 +744,7 @@ public final class LwsAuthProvider implements AuthProvider {
     private void checkAuthorizationServer(URI as) {
         if (pinnedAuthorizationServer != null
                 && !OpenIdDiscovery.sameIssuer(as.toString(), pinnedAuthorizationServer.toString())) {
-            throw new AuthException("The storage named authorization server " + as + ", but only "
+            throw new AuthException("The server named authorization server " + as + ", but only "
                     + pinnedAuthorizationServer + " is accepted (-Dlws.authServer)", null);
         }
         if (!BrowserLauncher.isSafeToLaunch(as)) {
@@ -704,7 +820,7 @@ public final class LwsAuthProvider implements AuthProvider {
             }
             return u;
         } catch (IllegalArgumentException | NullPointerException e) {
-            throw new AuthException("The storage sent an invalid " + name + ": " + value, e);
+            throw new AuthException("The server sent an invalid " + name + ": " + value, e);
         }
     }
 

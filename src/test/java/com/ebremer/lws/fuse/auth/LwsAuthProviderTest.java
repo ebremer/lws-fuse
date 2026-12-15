@@ -12,6 +12,7 @@ import com.ebremer.lws.fuse.LWSClient;
 import com.ebremer.lws.fuse.LWSException;
 import com.ebremer.lws.fuse.MockLwsServer;
 import com.ebremer.lws.fuse.auth.MockOpenIdServer.Reply;
+import com.nimbusds.jose.JOSEObjectType;
 import com.nimbusds.jose.JWSAlgorithm;
 import com.nimbusds.jose.JWSHeader;
 import com.nimbusds.jose.crypto.ECDSASigner;
@@ -35,8 +36,10 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
 /**
- * LWS authorization: 401 challenge → protected resource metadata and storage description, checked
- * → authorization server metadata → token exchange (LWS core §Authorization).
+ * LWS authorization (LWS OAuth Profile, Authorization): 401 challenge → protected resource
+ * metadata, checked → authorization server metadata → token exchange → the token's audience,
+ * checked against the realm. Servers of earlier drafts name a storage (with its description,
+ * checked) or an {@code as_uri} instead.
  */
 class LwsAuthProviderTest {
 
@@ -57,7 +60,7 @@ class LwsAuthProviderTest {
         storage.requiredToken = "AT-1";
         storage.putFile("/alice/a.txt", "secret");
         as.tokenHandler = req -> TOKEN_EXCHANGE.equals(req.form().get("grant_type"))
-                ? Reply.ok(tokens("AT-" + issued.incrementAndGet(), null, 3600))
+                ? Reply.ok(tokens(accessToken("AT-" + issued.incrementAndGet(), audienceOf(req.form().get("resource"))), null, 3600))
                 : Reply.error(400, "unsupported_grant_type");
     }
 
@@ -68,23 +71,133 @@ class LwsAuthProviderTest {
     }
 
     @Test
-    void theCredentialIsExchangedAtTheAuthorizationServerTheStorageNames() {
+    void theCredentialIsExchangedForATokenForTheRequestedUri() {
+        storage.realm = storage.base().resolve("/");   // the protection space: here the whole origin
         LWSClient client = client(provider(null, null));
 
         assertEquals("secret", new String(client.readAll("/a.txt"), UTF_8));
         assertEquals(1, as.tokenRequests.size());
         Map<String, String> form = as.tokenRequests.get(0).form();
         assertEquals(TOKEN_EXCHANGE, form.get("grant_type"));
-        assertEquals(storage.storageDescription().toString(), form.get("resource"), "resource is the storage the 401 links to");
+        assertEquals(storage.base().toString(), form.get("resource"), "resource is the URI whose request drew the 401, not the realm");
         assertEquals("the-credential", form.get("subject_token"));
         assertEquals(CredentialSource.JWT, form.get("subject_token_type"));
+        assertEquals(0, storage.count("GET", "/storage"), "the storage plays no part");
 
         storage.putFile("/alice/sub/b.txt", "b");
         client.readAll("/a.txt");
         client.stat("/a.txt");
         client.readAll("/sub/b.txt");
-        assertEquals(1, as.tokenRequests.size(), "the access token is reused within the storage");
+        assertEquals(1, as.tokenRequests.size(), "the access token is reused within the realm");
         assertEquals(1, metadataReads(), "and sent ahead: no other request was refused");
+    }
+
+    // ------------------------------------------------------------------ the realm (LWS OAuth Profile, 2026-12-15)
+
+    @Test
+    void aTokenWhoseAudienceLeavesOutTheRealmIsNotPresented() {
+        as.tokenHandler = req -> Reply.ok(tokens(accessToken("AT-1", "https://other.example/realm"), null, 3600));
+        LWSException e = assertThrows(LWSException.class, () -> client(provider(null, null)).readAll("/a.txt"));
+        assertEquals(LWSException.Kind.FORBIDDEN, e.kind());
+        assertFalse(as.tokenRequests.isEmpty());
+        assertTrue(storage.presentedTokens.isEmpty(), "the token never reached the server");
+    }
+
+    @Test
+    void anAccessTokenThatIsNotAJwtIsNotPresented() {
+        as.tokenHandler = req -> Reply.ok(tokens("AT-1", null, 3600));   // its audience cannot be checked
+        LWSException e = assertThrows(LWSException.class, () -> client(provider(null, null)).readAll("/a.txt"));
+        assertEquals(LWSException.Kind.FORBIDDEN, e.kind());
+        assertTrue(storage.presentedTokens.isEmpty());
+    }
+
+    @Test
+    void aRealmThatIsNotAnAbsoluteUriIsNotUsed() {
+        storage.realm = URI.create("alice");
+        assertRefused();
+    }
+
+    @Test
+    void aRealmNeedsNoStorageLink() {
+        storage.storageLinkOn401 = "";
+        assertEquals("secret", new String(client(provider(null, null)).readAll("/a.txt"), UTF_8));
+    }
+
+    /** A realm URI need not locate anything: a URN scopes no URIs, so each URI first used costs one 401. */
+    @Test
+    void aRealmOnNoOriginStillLeadsToItsToken() {
+        storage.realm = URI.create("urn:example:realm-1");
+        storage.putFile("/alice/b.txt", "b");
+        LWSClient client = client(provider(null, null));
+
+        assertEquals("secret", new String(client.readAll("/a.txt"), UTF_8));
+        assertEquals("b", new String(client.readAll("/b.txt"), UTF_8));
+        client.readAll("/a.txt");
+        assertEquals(1, as.tokenRequests.size(), "one token for the realm");
+        assertTrue(storage.presentedTokens.stream().distinct().count() == 1);
+    }
+
+    /**
+     * A server of the drafts up to 2026-12-14 that already sends a realm, as {@code ../lws-server}
+     * does: its authorization server takes only the storage as the resource.
+     */
+    @Test
+    void aServerThatTakesOnlyTheStorageAsTheResourceIsAskedForIt() {
+        String storageUri = storage.storageDescription().toString();
+        as.tokenHandler = req -> storageUri.equals(req.form().get("resource"))
+                ? Reply.ok(tokens(accessToken("AT-" + issued.incrementAndGet(), storageUri), null, 3600))
+                : Reply.error(400, "invalid_target");
+        LwsAuthProvider provider = provider(null, null);
+        provider.minTokenAgeForRenewal = Duration.ZERO;
+        LWSClient client = client(provider);
+
+        assertEquals("secret", new String(client.readAll("/a.txt"), UTF_8));
+        assertEquals(List.of(storage.base().toString(), storageUri),
+                as.tokenRequests.stream().map(r -> r.form().get("resource")).toList());
+
+        storage.requiredToken = "AT-2";   // AT-1 revoked: this origin now goes straight to the storage
+        assertEquals("secret", new String(client.readAll("/a.txt"), UTF_8));
+        assertEquals(3, as.tokenRequests.size());
+        assertEquals(storageUri, as.tokenRequests.get(2).form().get("resource"));
+    }
+
+    @Test
+    void aRefusedResourceIsNotRetriedWithoutAStorage() {
+        storage.storageLinkOn401 = "";
+        as.tokenHandler = req -> Reply.error(400, "invalid_target");
+        LWSException e = assertThrows(LWSException.class, () -> client(provider(null, null)).readAll("/a.txt"));
+        assertEquals(LWSException.Kind.FORBIDDEN, e.kind());
+        as.tokenRequests.forEach(r -> assertTrue(r.form().get("resource").startsWith(storage.base().toString()),
+                "only requested URIs were named: " + r.form().get("resource")));
+    }
+
+    @Test
+    void anotherRefusalDoesNotLeadToTheStorage() {
+        as.tokenHandler = req -> Reply.error(400, "invalid_request");
+        LWSException e = assertThrows(LWSException.class, () -> client(provider(null, null)).readAll("/a.txt"));
+        assertEquals(LWSException.Kind.FORBIDDEN, e.kind());
+        assertFalse(as.tokenRequests.isEmpty());
+        as.tokenRequests.forEach(r -> assertFalse(storage.storageDescription().toString().equals(r.form().get("resource")),
+                "only invalid_target says the server wants the storage"));
+    }
+
+    // ------------------------------------------------------------------ servers of earlier drafts
+
+    /** The drafts from 2026-10-23 to 2026-12-14: no realm, and a token for the storage the 401 links to. */
+    @Test
+    void aServerOfTheDraftsUpTo20261214GetsTheStorageAsTheResource() {
+        storage.storageChallenge = true;
+        LwsAuthProvider provider = provider(null, null);
+        provider.minTokenAgeForRenewal = Duration.ZERO;
+        LWSClient client = client(provider);
+
+        assertEquals("secret", new String(client.readAll("/a.txt"), UTF_8));
+        assertEquals(storage.storageDescription().toString(), as.tokenRequests.get(0).form().get("resource"));
+
+        storage.requiredToken = "AT-2";   // AT-1 revoked
+        assertEquals("secret", new String(client.readAll("/a.txt"), UTF_8));
+        assertEquals(2, as.tokenRequests.size());
+        assertEquals(1, storage.count("GET", "/storage"), "the storage description is read once");
     }
 
     @Test
@@ -117,12 +230,14 @@ class LwsAuthProviderTest {
 
     @Test
     void aStorageWhoseRootIsOnAnotherOriginIsNotUsed() {
+        storage.storageChallenge = true;
         storage.descriptionRoot = storage.base().toString().replace("127.0.0.1", "localhost");
         assertRefused();
     }
 
     @Test
-    void a401ThatLinksNoStorageIsNotActedOn() {
+    void a401WithNeitherRealmNorStorageIsNotActedOn() {
+        storage.storageChallenge = true;
         storage.storageLinkOn401 = "";
         assertRefused();
     }
@@ -143,6 +258,7 @@ class LwsAuthProviderTest {
     @Test
     void aUriOutsideTheStorageGetsTheTokenItsChallengeLedTo() {
         // URIs are opaque: the root (and the storage) need not contain every resource's URI.
+        storage.storageChallenge = true;
         storage.descriptionRoot = storage.base().resolve("/elsewhere/").toString();
         LWSClient client = client(provider(null, null));
 
@@ -178,7 +294,7 @@ class LwsAuthProviderTest {
 
     @Test
     void anExpiringTokenIsExchangedAgainBeforeUse() {
-        as.tokenHandler = req -> Reply.ok(tokens("AT-1", null, 1));   // inside the 30 s renewal margin
+        as.tokenHandler = req -> Reply.ok(tokens(accessToken("AT-1", storage.realm().toString()), null, 1));   // inside the 30 s renewal margin
         LWSClient client = client(provider(null, null));
 
         client.readAll("/a.txt");
@@ -197,7 +313,6 @@ class LwsAuthProviderTest {
         assertEquals("secret", new String(client.readAll("/a.txt"), UTF_8));
         assertEquals(2, as.tokenRequests.size());
         assertEquals(2, metadataReads(), "each 401 is checked again");
-        assertEquals(1, storage.count("GET", "/storage"), "the storage description is read once");
     }
 
     @Test
@@ -475,6 +590,28 @@ class LwsAuthProviderTest {
     /** How many times protected resource metadata was read. */
     private long metadataReads() {
         return storage.requests.stream().filter(r -> r.startsWith("GET /.well-known/oauth-protected-resource/")).count();
+    }
+
+    /**
+     * The audience an authorization server gives a token for {@code resource}: the storage, which
+     * clients of the drafts up to 2026-12-14 name; otherwise the realm the resource belongs to.
+     */
+    private String audienceOf(String resource) {
+        return storage.storageDescription().toString().equals(resource) ? resource : storage.realm().toString();
+    }
+
+    /** An RFC 9068 access token from the authorization server; the mock storage accepts it by its {@code jti}. */
+    private String accessToken(String jti, String audience) {
+        try {
+            SignedJWT jwt = new SignedJWT(new JWSHeader.Builder(JWSAlgorithm.ES256).type(new JOSEObjectType("at+jwt")).build(),
+                    new JWTClaimsSet.Builder().issuer(as.issuer().toString()).subject("https://id.example/agent")
+                            .claim("client_id", "https://id.example/agent").audience(audience).jwtID(jti)
+                            .issueTime(new Date()).expirationTime(Date.from(Instant.now().plusSeconds(3600))).build());
+            jwt.sign(new ECDSASigner(Keys.loadOrGenerateP256(null)));
+            return jwt.serialize();
+        } catch (Exception e) {
+            throw new IllegalStateException(e);
+        }
     }
 
     private LwsAuthProvider provider(AuthProvider fallback, URI pinned) {
