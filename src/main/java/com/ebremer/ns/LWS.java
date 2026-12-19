@@ -9,9 +9,10 @@ import org.apache.jena.rdf.model.ResourceFactory;
  *
  * <p>Project-local vocabulary constants (a drop-in for the terms formerly provided by
  * {@code halcyon-core}), so the LWS client depends only on Jena, not on that artifact. Current as
- * of the LWS 1.0 vocabulary at w3c/lws-protocol {@code dee55cc} (2026-12-14); member metadata
- * reuses {@code dcterms:modified}, and a representation's {@code dcterms:format} and
- * {@code schema:size}.
+ * of the LWS 1.0 vocabulary at w3c/lws-protocol {@code e72696c} (2026-12-18); member metadata
+ * reuses {@code dcterms:modified}, a representation's {@code dcterms:format} and
+ * {@code schema:size}, and the versions a service or capability implements
+ * {@code dcterms:conformsTo}.
  *
  * @see <a href="https://w3c.github.io/lws-protocol/lws10-vocab/">LWS vocabulary</a>
  */

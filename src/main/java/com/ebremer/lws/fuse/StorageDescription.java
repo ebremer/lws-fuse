@@ -9,20 +9,36 @@ import jakarta.json.JsonString;
 import jakarta.json.JsonValue;
 import java.io.ByteArrayInputStream;
 import java.net.URI;
+import java.util.ArrayList;
 import java.util.List;
 
 /**
  * An LWS storage description (LWS core, Storage Description Resource): a controlled identifier
  * document typed {@code Storage}, naming the storage's root container ({@code StorageRoot}
  * service) and the capabilities the storage has. Like a container listing, it is read as plain
- * JSON with the LWS property names; the JSON-LD context is not fetched.
+ * JSON with the LWS property names; the JSON-LD context is not fetched. Services and capabilities
+ * of other types are ignored, as the core requires.
+ *
+ * <p>Since w3c/lws-protocol#317 (the core draft of 18 December 2026), services and capabilities
+ * name the versions of the specifications they implement in {@code conformsTo} (LWS core,
+ * Specification Versions). URIs this client does not know are no error: they only matter where
+ * {@link #SPEC_CORE} is not among them.
  *
  * @param id           the storage's URI ({@code id}; the URL the description was read from if absent)
  * @param storageRoot  the {@code serviceEndpoint} of its {@code StorageRoot} service, exactly as given
- * @param move         its {@code MoveResource} capability, or {@code null} if it has none
+ * @param conformsTo   the specification versions its {@code StorageRoot} service names; empty in the
+ *                     drafts before 18 December 2026
+ * @param move         its {@code MoveResource} capability, or {@code null} if it has none; of several,
+ *                     the first that {@linkplain MoveCapability#followsCore() follows} LWS 1.0 core
  * @author Erich Bremer
  */
-public record StorageDescription(URI id, URI storageRoot, MoveCapability move) {
+public record StorageDescription(URI id, URI storageRoot, List<URI> conformsTo, MoveCapability move) {
+
+    /**
+     * The URI that names LWS 1.0 core, the version this client implements, in {@code conformsTo}.
+     * A later version has another URI, listed next to this one by a storage that implements both.
+     */
+    public static final URI SPEC_CORE = URI.create("https://www.w3.org/TR/lws10-core/");
 
     /**
      * The {@code Accept} of a request for a URL that may be a storage description (or a container):
@@ -42,12 +58,33 @@ public record StorageDescription(URI id, URI storageRoot, MoveCapability move) {
      * @param containers           containers may be moved, with everything in them
      * @param preservesIdentifier  whether a moved resource keeps its URI; {@code null} if not stated,
      *                             in which case only the response to the move tells
+     * @param conformsTo           the specification versions to read it by: those it names, or else
+     *                             those of the {@code StorageRoot} service
      */
-    public record MoveCapability(boolean dataResources, boolean containers, Boolean preservesIdentifier) {
+    public record MoveCapability(boolean dataResources, boolean containers, Boolean preservesIdentifier,
+                                 List<URI> conformsTo) {
 
         public boolean appliesTo(boolean container) {
             return container ? containers : dataResources;
         }
+
+        /**
+         * Whether it is the capability LWS 1.0 core defines, as far as it says. One that only
+         * follows versions this client does not know may mean something else, so is not to be used.
+         */
+        public boolean followsCore() {
+            return namesCore(conformsTo);
+        }
+    }
+
+    /** Whether the storage implements LWS 1.0 core, as far as it says. */
+    public boolean followsCore() {
+        return namesCore(conformsTo);
+    }
+
+    /** Whether {@code versions} include {@link #SPEC_CORE}; none at all is a server of the earlier drafts. */
+    private static boolean namesCore(List<URI> versions) {
+        return versions.isEmpty() || versions.contains(SPEC_CORE);
     }
 
     /**
@@ -80,6 +117,7 @@ public record StorageDescription(URI id, URI storageRoot, MoveCapability move) {
             }
         }
         URI root = null;
+        List<URI> versions = List.of();
         for (JsonValue s : setOf(doc.get("service"))) {
             if (s instanceof JsonObject svc && hasType(svc.get("type"), "StorageRoot")
                     && svc.get("serviceEndpoint") instanceof JsonString ep) {
@@ -89,16 +127,22 @@ public record StorageDescription(URI id, URI storageRoot, MoveCapability move) {
                     throw new LWSException(LWSException.Kind.INVALID, "Storage description " + url
                             + " names an invalid storage root: " + ep.getString(), e);
                 }
+                versions = conformsTo(svc);
                 break;
             }
         }
         if (root == null) {
             throw new LWSException(LWSException.Kind.INVALID, "Storage description " + url + " has no StorageRoot service");
         }
-        return new StorageDescription(id, root, moveCapability(doc.get("capability")));
+        return new StorageDescription(id, root, versions, moveCapability(doc.get("capability"), versions));
     }
 
-    private static MoveCapability moveCapability(JsonValue capabilities) {
+    /**
+     * The {@code MoveResource} capability this client can use, or else the first there is. One that
+     * names no versions follows the core version of the {@code StorageRoot} service.
+     */
+    private static MoveCapability moveCapability(JsonValue capabilities, List<URI> coreVersions) {
+        MoveCapability unknown = null;
         for (JsonValue c : setOf(capabilities)) {
             if (!(c instanceof JsonObject cap) || !hasType(cap.get("type"), "MoveResource")) {
                 continue;
@@ -109,9 +153,35 @@ public record StorageDescription(URI id, URI storageRoot, MoveCapability move) {
             JsonValue preserves = cap.get("preservesIdentifier");
             Boolean preservesIdentifier = preserves == JsonValue.TRUE ? Boolean.TRUE
                     : preserves == JsonValue.FALSE ? Boolean.FALSE : null;
-            return new MoveCapability(data, containers, preservesIdentifier);
+            List<URI> own = conformsTo(cap);
+            MoveCapability move = new MoveCapability(data, containers, preservesIdentifier,
+                    own.isEmpty() ? coreVersions : own);
+            if (move.followsCore()) {
+                return move;
+            }
+            if (unknown == null) {
+                unknown = move;
+            }
         }
-        return null;
+        return unknown;
+    }
+
+    /** The URIs in the {@code conformsTo} of a service or capability, in order; anything else there is skipped. */
+    private static List<URI> conformsTo(JsonObject serviceOrCapability) {
+        List<URI> uris = new ArrayList<>();
+        for (JsonValue v : setOf(serviceOrCapability.get("conformsTo"))) {
+            if (v instanceof JsonString s) {
+                try {
+                    URI uri = URI.create(s.getString());
+                    if (uri.isAbsolute()) {
+                        uris.add(uri);
+                    }
+                } catch (IllegalArgumentException notAUri) {
+                    // not a valid value
+                }
+            }
+        }
+        return List.copyOf(uris);
     }
 
     /** A set-valued property: an array, or a single value standing for a set of one. */

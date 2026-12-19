@@ -256,7 +256,8 @@ public final class LWSClient {
      * {@code serviceEndpoint} of its {@code StorageRoot} service, exactly as given; otherwise the
      * resource {@code url} names (after any redirects), taken to be a container. As a convenience
      * for typed URLs, if nothing is at {@code url} and its path lacks a trailing {@code '/'}, the
-     * same URL with one is tried.
+     * same URL with one is tried. A storage that names only specification versions this client does
+     * not know is mounted too, with a warning.
      *
      * @throws LWSException {@link LWSException.Kind#INVALID} if {@code url} is a storage description
      *                      without a usable {@code StorageRoot}
@@ -292,6 +293,10 @@ public final class LWSClient {
             return here;
         }
         log.info("{} is a storage description; mounting its storage root {}", url, sd.storageRoot());
+        if (!sd.followsCore()) {
+            log.warn("The storage says it implements {}, not LWS 1.0 core ({}), which this client follows; "
+                    + "some operations may fail", sd.conformsTo(), StorageDescription.SPEC_CORE);
+        }
         return sd.storageRoot();
     }
 
@@ -302,8 +307,9 @@ public final class LWSClient {
     }
 
     /**
-     * The {@code MoveResource} capability of the mounted storage, or {@code null} if it has none
-     * or its description could not be read. The storage is the target of the root's
+     * The {@code MoveResource} capability of the mounted storage, or {@code null} if it has none,
+     * has one only in specification versions this client does not know, or its description could
+     * not be read. The storage is the target of the root's
      * {@code Link: rel="https://www.w3.org/ns/lws#storage"}; its description is read once (a
      * request that fails without an HTTP answer is retried on the next call).
      */
@@ -319,10 +325,15 @@ public final class LWSClient {
                 HttpResponse<Void> h = head(base);
                 URI storage = is2xx(h.statusCode()) ? Links.first(h.headers(), h.uri(), LWS.storage.getURI()) : null;
                 StorageDescription sd = storage == null ? null : readStorageDescription(storage);
-                moveCapability = sd == null ? null : sd.move();
+                StorageDescription.MoveCapability move = sd == null ? null : sd.move();
+                moveCapability = move != null && move.followsCore() ? move : null;
                 moveCapabilityKnown = true;
                 if (storage == null) {
                     log.debug("{} names no storage; moving between directories copies", base);
+                } else if (move != null && moveCapability == null) {
+                    log.warn("Storage {} lets clients move resources as {} define it, not LWS 1.0 core ({}), which "
+                            + "this client follows; moving between directories copies", storage, move.conformsTo(),
+                            StorageDescription.SPEC_CORE);
                 } else if (moveCapability == null) {
                     log.debug("Storage {} describes no MoveResource capability; moving between directories copies", storage);
                 }
@@ -992,7 +1003,8 @@ public final class LWSClient {
     /**
      * Whether the storage lets clients move a resource of this kind into another container: its
      * description has a {@code MoveResource} capability that applies to it (LWS core, Storage
-     * Capabilities). Without one, clients must not assume that the {@code up} link can be changed.
+     * Capabilities), in a version of the core this client knows (Specification Versions). Without
+     * one, clients must not assume that the {@code up} link can be changed.
      */
     public boolean canMove(boolean container) {
         StorageDescription.MoveCapability m = moveCapability();
