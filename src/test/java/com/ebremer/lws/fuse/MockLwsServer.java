@@ -29,7 +29,7 @@ import java.util.regex.Pattern;
 
 /**
  * An in-memory LWS server for tests and manual mounts, following the LWS 1.0 core protocol and
- * the LWS OAuth Profile (w3c/lws-protocol, 2026-12-15):
+ * the LWS OAuth Profile (w3c/lws-protocol, 2026-12-18):
  * <ul>
  *   <li>a container is listed as JSON-LD in the LWS profile
  *       ({@code application/ld+json; profile="https://www.w3.org/ns/lws/v1"}: {@code id}, {@code type},
@@ -44,7 +44,8 @@ import java.util.regex.Pattern;
  *   <li>every {@code GET}/{@code HEAD} carries an {@code ETag} and {@code Link} headers for
  *       {@code type}, {@code up}, {@code linkset} and {@code lws#storage}; {@code /storage} is the
  *       storage description ({@code application/cid}; {@code application/lws+cid} under
- *       {@link #earlierDraftMedia}), readable without a token;</li>
+ *       {@link #earlierDraftMedia}), readable without a token, whose {@code StorageRoot} names
+ *       LWS 1.0 core in {@code conformsTo} (see {@link #rootConformsTo});</li>
  *   <li>{@code <resource>.meta} is its linkset ({@code application/linkset+json}); after
  *       {@link #allowMoves}, the description has a {@code MoveResource} capability and a JSON
  *       Patch of the {@code up} link moves the resource. With {@link #userDefinedLinks}, the
@@ -130,7 +131,7 @@ public final class MockLwsServer implements AutoCloseable {
     /**
      * The media types and member shape of the drafts before 23 November 2026:
      * {@code application/lws+json} listings whose members state their own {@code format} and
-     * {@code size}, and an {@code application/lws+cid} storage description.
+     * {@code size}, and an {@code application/lws+cid} storage description without {@code conformsTo}.
      */
     public volatile boolean earlierDraftMedia;
     /** List only the required member properties (id, type, format), not size or modified. */
@@ -202,6 +203,13 @@ public final class MockLwsServer implements AutoCloseable {
     public volatile String locationOrigin;
     /** The storage description's {@code StorageRoot} endpoint; {@link #base()} when null. */
     public volatile String descriptionRoot;
+    /**
+     * The {@code conformsTo} (JSON) of the description's {@code StorageRoot} service, or null for
+     * none, as in the drafts before 18 December 2026 (#317).
+     */
+    public volatile String rootConformsTo = "[\"https://www.w3.org/TR/lws10-core/\"]";
+    /** The {@code conformsTo} (JSON) of the description's {@code MoveResource} capability; none when null. */
+    public volatile String moveConformsTo;
     /** How many DELETEs asked for recursion ({@code Depth: infinity}). */
     public final AtomicInteger recursiveDeletes = new AtomicInteger();
     /** Print each request to stdout. */
@@ -430,13 +438,16 @@ public final class MockLwsServer implements AutoCloseable {
         }
         if (moveDataResources) {
             capabilities.add("{\"type\":\"MoveResource\",\"appliesTo\":[\"DataResource\""
-                    + (moveContainers ? ",\"Container\"" : "") + "],\"preservesIdentifier\":" + preserveIdentifiers + "}");
+                    + (moveContainers ? ",\"Container\"" : "") + "],\"preservesIdentifier\":" + preserveIdentifiers
+                    + (moveConformsTo != null ? ",\"conformsTo\":" + moveConformsTo : "") + "}");
         }
         String capability = capabilities.isEmpty() ? "" : ",\"capability\":[" + String.join(",", capabilities) + "]";
         send(ex, 200, ("{\"@context\":[\"https://www.w3.org/ns/cid/v1\",\"https://www.w3.org/ns/lws/v1\"],"
                 + "\"id\":\"" + storageDescription() + "\",\"type\":\"Storage\"" + capability + ","
                 + "\"service\":[{\"type\":\"StorageRoot\",\"serviceEndpoint\":\""
-                + (descriptionRoot != null ? descriptionRoot : base()) + "\"}]}").getBytes(UTF_8));
+                + (descriptionRoot != null ? descriptionRoot : base()) + "\""
+                + (rootConformsTo != null && !earlierDraftMedia ? ",\"conformsTo\":" + rootConformsTo : "")
+                + "}]}").getBytes(UTF_8));
     }
 
     /** Protected resource metadata (RFC 9728) for the resource at {@code path}. */

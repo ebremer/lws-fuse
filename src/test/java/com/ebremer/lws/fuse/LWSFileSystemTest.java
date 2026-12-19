@@ -531,6 +531,19 @@ class LWSFileSystemTest {
     }
 
     @Test
+    void aMoveDefinedByAnotherVersionOfLwsIsCopiedInstead() {
+        server.allowMoves(true, true);
+        server.moveConformsTo = "[\"https://specs.example/lws-core/next/\"]";
+        server.putFile("/alice/a/x.txt", "x");
+        server.mkdir("/alice/b/");
+
+        assertEquals(0, fs.rename("/a/x.txt", "/b/x.txt"));
+        assertEquals(0, server.count("PATCH"));
+        assertEquals("x", server.content("/alice/b/x.txt"));
+        assertFalse(server.exists("/alice/a/x.txt"));
+    }
+
+    @Test
     void aMoveTheServerRefusesIsCopiedInstead() {
         server.allowMoves(true, true);
         server.moveStatus = 409;

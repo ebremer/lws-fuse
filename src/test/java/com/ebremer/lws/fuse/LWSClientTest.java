@@ -526,6 +526,16 @@ class LWSClientTest {
         assertEquals(LWSException.Kind.INVALID, e.kind());
     }
 
+    /** Clients must ignore the conformsTo URIs they do not recognize (#317), so the storage is mounted all the same. */
+    @Test
+    void aStorageOfAVersionThisClientDoesNotKnowIsStillMounted() {
+        server.rootConformsTo = "[\"https://specs.example/lws-core/next/\"]";
+        server.putFile("/alice/x.txt", "x");
+        LWSClient mounted = new LWSClient(client.storageRoot(server.storageDescription()), AuthProvider.anonymous());
+        assertEquals(server.base(), mounted.base());
+        assertEquals("x", new String(mounted.readAll("/x.txt"), UTF_8));
+    }
+
     @Test
     void aMoveCapabilityIsReadFromTheStorageDescription() {
         StorageDescription sd = StorageDescription.parse(("{\"id\":\"https://s.example/\",\"type\":[\"Storage\"],"
@@ -551,6 +561,32 @@ class LWSClientTest {
     void nothingIsMovableWithoutAMoveCapability() {
         assertFalse(client.canMove(false));
         assertFalse(client.canMove(true));
+    }
+
+    @Test
+    void aStorageOfTheEarlierDraftsMovesWithoutNamingAVersion() {
+        server.rootConformsTo = null;
+        server.allowMoves(true, true);
+        assertTrue(client.canMove(false));
+        assertTrue(client.canMove(true));
+    }
+
+    /** A capability follows its own conformsTo, or else the StorageRoot's (LWS core, Specification Versions). */
+    @Test
+    void aMoveCapabilityOnlyInAVersionThisClientDoesNotKnowIsNotUsed() {
+        String next = "\"https://specs.example/lws-core/next/\"";
+        String core = "\"https://www.w3.org/TR/lws10-core/\"";
+        server.allowMoves(true, true);
+        server.moveConformsTo = "[" + next + "]";
+        assertFalse(client.canMove(false));
+        assertFalse(client.canMove(true));
+
+        server.moveConformsTo = "[" + next + "," + core + "]";
+        assertTrue(newClient().canMove(false), "both versions");
+
+        server.moveConformsTo = null;
+        server.rootConformsTo = "[" + next + "]";
+        assertFalse(newClient().canMove(false), "the version of the StorageRoot");
     }
 
     @Test
