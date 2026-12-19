@@ -109,6 +109,8 @@ LWS authorization server. The rest are plain unit tests. They cover:
   realm containment, and no downgrade to it), authorization-server metadata and the credential types it accepts, token exchange and renewal, non-`Bearer`
   tokens refused, no direct credential for a server that speaks LWS authorization, and the
   credential of each suite (ID token, self-issued JWT, SAML);
+- the specification versions a storage description names (`conformsTo`): unknown ones, none (the
+  earlier drafts), and a capability's own or its storage root's;
 - moving resources: the `MoveResource` capability, the JSON Patch of a linkset's `up` link (with
   a `test` of its context's `anchor`), linksets with user-defined link contexts, containers,
   servers that re-identify moved resources or refuse the move;

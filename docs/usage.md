@@ -14,7 +14,7 @@ client**: it speaks only HTTP and the W3C Linked Web Storage protocol and vocabu
 (`https://www.w3.org/ns/lws#`), over `java.net.http`, and carries no Solid-specific code and no
 LDP (LWS defines its own containment model). It follows the
 [LWS 1.0 core protocol](https://w3c.github.io/lws-protocol/lws10-core/) as of w3c/lws-protocol
-`c7e94f0` (2026-12-15), and keeps working with servers that implement earlier drafts.
+`e72696c` (2026-12-18), and keeps working with servers that implement earlier drafts.
 
 Access follows LWS authorization: the server names an authorization server, where the client
 exchanges an authentication credential (an OpenID Connect ID token, a self-issued
@@ -74,6 +74,11 @@ mounted as given, with a warning in the log. The mounted storage's description (
 response with `rel="https://www.w3.org/ns/lws#storage"`) is read when a rename first needs to know
 whether the storage can move resources between containers. LWS has no rename, so a new name is
 always a copy.
+
+A storage description also names the versions of LWS the storage implements (`conformsTo`). This
+client implements LWS 1.0, `https://www.w3.org/TR/lws10-core/`. A storage that names only other
+versions is mounted all the same, with a warning in the log if you mount it by its description.
+One that names none follows an earlier draft.
 
 Because HTTP has no random-access write, a resource opened for writing is buffered in full, in a
 temporary *spool file* rather than in memory: its current content is downloaded once on the first
@@ -557,7 +562,9 @@ names it.
   gives the moved resource a new URI says so in its response, and the mount follows it. Open files
   follow too. If the server refuses the move as unsupported (`405`, `409`, `415`, `422`, …), the
   client copies instead, as below. A `403` is reported as `EACCES`, since a copy would need the
-  same permissions.
+  same permissions. A capability that names only versions of LWS the client does not know (in its
+  own `conformsTo`, or else in the storage root's) is not used: the client logs a warning and
+  copies.
 - **Other renames copy.** LWS has no rename: a name is the last segment of a URI the server
   assigns. So a new name, or a move the storage does not make, copies. A file is downloaded,
   uploaded under the new name, and the original deleted. A directory has every entry copied to
@@ -668,7 +675,7 @@ self-issued did:key / controlled-identifier JWTs, and holds their keys.
 | `LWSFileSystem` | `FuseStubFS` subclass; maps FUSE callbacks to `LWSClient` calls, manages handles, write buffers, the attribute and listing caches, directory rename and the unmount flush, builds the `AuthProvider` from config, and provides `main`. |
 | `LWSClient` | The LWS protocol client over `java.net.http`: navigation by containment (path → URI through listings, cached), `POST` create (with a `Slug` name hint), `PUT` update, `DELETE` (also `Depth: infinity`, for library use), moves (a JSON Patch of the linkset's `up` link), `Range` reads, streamed downloads, storage discovery, conditional uploads, bounded retries, and authentication via an `AuthProvider` (401 → new credentials → retry). Thread-safe and FUSE-agnostic. |
 | `ContainerListing` | Parses one listing page: JSON-LD in the LWS profile (or `application/lws+json`) as plain JSON, or Turtle (the LWS profile, or earlier-draft servers) with Jena. |
-| `StorageDescription` | Parses a storage description: its `StorageRoot` and its `MoveResource` capability. |
+| `StorageDescription` | Parses a storage description: its `StorageRoot`, its `MoveResource` capability, and the specification versions they name (`conformsTo`). |
 | `Links` | Parses `Link` headers (RFC 8288), and reads only the links about the resource itself (no `anchor`, or one naming it); the client follows `next` pages, reads `type`, and follows `linkset` and the storage link. |
 | `OpenFile` | A per-path, reference-counted write buffer spooled to a temporary file: lazy load, in-place edit/truncate, and a single conditional upload of a snapshot on flush (`PUT`, or `POST` for a new file). |
 | `ReadAhead` | Per-handle read-ahead block with a window that grows on sequential reads. |
@@ -746,7 +753,7 @@ records everything reachable.
 
 The LWS [core protocol](https://w3c.github.io/lws-protocol/lws10-core/),
 [vocabulary](https://w3c.github.io/lws-protocol/lws10-vocab/) and authentication suites are W3C
-drafts that still change. This client follows w3c/lws-protocol `c7e94f0` (2026-12-15: the core,
+drafts that still change. This client follows w3c/lws-protocol `e72696c` (2026-12-18: the core,
 the [LWS OAuth Profile](https://w3c.github.io/lws-protocol/lws10-oauth/) and the authentication
 suites):
 - Containers are listed as JSON-LD in the LWS profile, `application/ld+json; profile="https://www.w3.org/ns/lws/v1"`:
@@ -761,7 +768,12 @@ suites):
   carry the LWS profile (`profile="https://www.w3.org/ns/lws/v1"`); Turtle is parsed as RDF
   either way.
 - The storage description is a controlled identifier document, `application/cid`
-  (`application/lws+cid` in the earlier drafts).
+  (`application/lws+cid` in the earlier drafts). Since 2026-12-18 its services and capabilities
+  name the specification versions they implement in `conformsTo`, a set of URIs. The `StorageRoot`
+  must name `https://www.w3.org/TR/lws10-core/`; a later version will have another URI, listed
+  next to it. The client ignores URIs it does not know, and a description without any is an
+  earlier draft's. It uses a `MoveResource` capability only if that is defined by LWS 1.0 core:
+  its own `conformsTo`, or else the `StorageRoot`'s, names the core or nothing at all.
 - Resources are created with `POST` and a server-assigned URI, updated with `PUT`, and deleted
   with `DELETE`. The specification names no way to suggest a name; the client sends a `Slug`
   header, which servers may ignore. URIs are not assumed to mirror the hierarchy, and URIs the

@@ -942,6 +942,46 @@ Spec changes after `dee55cc` that concern the client:
   - The spec does not say whether a client may reuse a realm's token for another URI on the same
     origin without a 401 naming that realm. The client does so within the realm URI.
 
+### Update to w3c/lws-protocol `e72696c` (2026-12-18)
+
+One spec change after `c7e94f0`, in the core's storage description (#317, resolving #291):
+- services and capabilities name the specification versions they implement in `conformsTo`
+  (`dcterms:conformsTo`), a set of URIs. It is REQUIRED for `StorageRoot`, which MUST name
+  `https://www.w3.org/TR/lws10-core/`, RECOMMENDED for other services and OPTIONAL for
+  capabilities. A later version has another URI, listed next to the earlier one;
+- a capability the core defines, such as `MoveResource`, follows the version the `StorageRoot`
+  names if it names none itself;
+- clients MUST process the values as URIs, and MUST ignore URIs, services and capabilities they do
+  not recognize.
+
+Each notification suite defines its own URI, which does not concern the client. Nor does
+authorization, which the new section leaves to the OAuth profile.
+- [x] **C-48 Specification versions.** `StorageDescription` reads `conformsTo` of the `StorageRoot`
+  and of the `MoveResource` capability (its own, or else the `StorageRoot`'s). Values that are not
+  absolute URIs are skipped. Naming no version is a server of the earlier drafts, and nothing
+  changes for it. Where versions are named and LWS 1.0 core is not among them:
+  - the storage is still mounted. If it is mounted by its description, a warning names the
+    versions;
+  - the `MoveResource` capability is not used, since another version may define it differently: the
+    client warns and copies. Of several such capabilities, it takes the first one the core defines.
+- [x] **C-49 Docs, vocabulary and tests.** README, docs and the mock name `e72696c`/2026-12-18.
+  `com.ebremer.ns.LWS` has every term it needs; the vocabulary only gave `dcterms:conformsTo` an
+  IRI range. The mock's `StorageRoot` names the core (`rootConformsTo`, `moveConformsTo`; none
+  under `earlierDraftMedia`). New `StorageDescriptionTest` (8), three `LWSClientTest`s and an
+  `LWSFileSystemTest`.
+  - *Verified:* 250 tests pass, 12 of them new, with Windows Maven and WinFsp.
+  - *Mutation check:* each of nine mutations fails at least one new test. The mutations: unknown
+    versions accepted, no version refused, only the first URI read, a capability's own versions
+    ignored, no fallback to the `StorageRoot`'s, the first capability taken whatever its version,
+    relative references kept, the client not checking the version, and an unknown storage refused.
+  - *Live:* not run against `../lws-server`, whose last commit (`87aca07`) follows `c7e94f0` and
+    names no version on its `StorageRoot`.
+- [ ] **C-50 Open points.**
+  - Mounting a container's own URL reads no storage description until a rename needs it, so an
+    unknown version is not noticed at startup. Checking would cost each mount two more requests.
+  - The spec does not say whether a storage may have two `StorageRoot` services, one per version.
+    The client takes the first.
+
 ## P3 — Docs and small cleanups
 
 - [x] **P3-6 Docs have drifted from the code.**
